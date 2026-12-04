@@ -91,3 +91,22 @@ jobs:
             exit 1
           fi
           echo "### 배포 완료 — https://$PROJECT.web.app" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 동작 확인 (서버 응답·화면·로그인 방식)
+        shell: bash
+        run: |
+          set -e
+          R=$(curl -s -m 60 -X POST -H "Content-Type: application/json" -d '{"data":{"fn":"bootstrap","args":[]}}' \
+            "https://asia-northeast3-$PROJECT.cloudfunctions.net/api")
+          echo "서버: $R" | head -c 400; echo
+          echo "$R" | grep -q '"installed"' || { echo "::error title=서버 응답 이상::$R"; exit 1; }
+          C=$(curl -s -o /dev/null -w "%{http_code}" "https://$PROJECT.web.app/")
+          echo "화면: HTTP $C"; [ "$C" = "200" ] || { echo "::error::화면이 열리지 않습니다 (HTTP $C)"; exit 1; }
+          KEY=$(grep -o "AIza[0-9A-Za-z_-]*" public/js/firebase-config.js | head -1)
+          A=$(curl -s -m 30 -X POST -H "Content-Type: application/json" \
+            -d '{"email":"nobody@t.essay.local","password":"wrong-password","returnSecureToken":true}' \
+            "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=$KEY")
+          echo "로그인 방식: $(echo "$A" | jq -r '.error.message // "ok"')"
+          if echo "$A" | grep -q "OPERATION_NOT_ALLOWED\|CONFIGURATION_NOT_FOUND"; then
+            echo "::warning title=로그인 설정 필요::Firebase 콘솔 → Authentication → 로그인 방법에서 '이메일/비밀번호'를 켜 주세요."
+          fi
