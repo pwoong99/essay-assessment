@@ -1,0 +1,54 @@
+// 화면 시험용 서버: public/ 를 그대로 주고, boot.js 만 가짜 백엔드로 바꾼다. node test/ui-server.js 8123
+process.env.GCLOUD_PROJECT = 'demo-essay';
+const Module = require('module');
+const fake = require('./fake-admin');
+const origLoad = Module._load;
+Module._load = function (req, ...rest) { return req === 'firebase-admin' ? fake.fakeAdmin : origLoad.call(this, req, ...rest); };
+global.fetch = async (url, opt) => {
+  const prompt = JSON.parse(opt.body).contents[0].parts[0].text;
+  const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
+  const out = { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 3, 근거: '"줄이자"라고 써서 조건을 채웠습니다.' }], 총평: '잘했어요' }] })) };
+  return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) };
+};
+const { api } = require('../index.js');
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const PUB = path.join(__dirname, '..', '..', 'public');
+
+const BOOT = `
+const T='t.essay.local', S='s.essay.local';
+const nn=s=>String(s==null?'':s).replace(/\\s+/g,'');
+const p2=n=>{const s=String(n).trim();return /^\\d+$/.test(s)?String(Number(s)).padStart(2,'0'):s;};
+const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Uid':sessionStorage.getItem('uid')||''},body:JSON.stringify(b)}).then(r=>r.json()).then(j=>{if(j.error)throw new Error(j.error);return j.data;});
+async function login(email,pw){const uid=await post('/login',{email,pw});if(!uid)throw new Error('입력한 정보가 일치하지 않습니다.');sessionStorage.setItem('uid',uid);}
+window.FB={ready:Promise.resolve(),
+ api:(fn,args)=>post('/api',{fn,args}),
+ studentLogin:(c,n,name,pw)=>login('s-'+String(c).trim()+'-'+p2(n)+'@'+S,'ESSAY|'+nn(name)+'|'+pw),
+ teacherLogin:(id,pw)=>login(String(id).trim().toLowerCase()+'@'+T,pw),
+ logout:async()=>sessionStorage.removeItem('uid'),
+ changePassword:async(who,o,n)=>{const w=p=>who.student?'ESSAY|'+nn(who.name)+'|'+p:p;const r=await post('/chpw',{o:w(o),n:w(n)});if(!r)throw new Error('현재 비밀번호가 일치하지 않습니다.');}};
+window.dispatchEvent(new Event('fb-ready'));`;
+
+http.createServer(async (req, res) => {
+  const send = (code, type, body) => { res.writeHead(code, { 'Content-Type': type }); res.end(body); };
+  if (req.method === 'POST') {
+    let raw = ''; for await (const c of req) raw += c;
+    const b = JSON.parse(raw || '{}');
+    const uid = req.headers['x-uid'] || null;
+    try {
+      let data;
+      if (req.url === '/login') data = fake.signIn(b.email, b.pw);
+      else if (req.url === '/chpw') { const u = fake.USERS.get(uid); data = !!(u && u.password === b.o); if (data) u.password = b.n; }
+      else data = await api.run({ data: b, auth: uid ? { uid } : null, rawRequest: {} });
+      return send(200, 'application/json', JSON.stringify({ data: data === undefined ? null : data }));
+    } catch (e) { return send(200, 'application/json', JSON.stringify({ error: e.message })); }
+  }
+  let p = decodeURIComponent(req.url.split('?')[0]);
+  if (p === '/') p = '/index.html';
+  if (p === '/js/boot.js') return send(200, 'text/javascript', BOOT);
+  const f = path.join(PUB, p);
+  if (!f.startsWith(PUB) || !fs.existsSync(f)) return send(404, 'text/plain', 'nf');
+  const type = p.endsWith('.html') ? 'text/html' : p.endsWith('.css') ? 'text/css' : 'text/javascript';
+  send(200, type + '; charset=utf-8', fs.readFileSync(f));
+}).listen(Number(process.argv[2] || 8123), () => console.log('ready'));

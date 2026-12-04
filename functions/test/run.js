@@ -1,0 +1,161 @@
+// 가짜 Firestore·Auth 위에서 api 전체 흐름을 시험한다: node test/run.js
+process.env.GCLOUD_PROJECT = 'demo-essay';
+const Module = require('module');
+const fake = require('./fake-admin');
+const origLoad = Module._load;
+Module._load = function (req, ...rest) {
+  if (req === 'firebase-admin') return fake.fakeAdmin;
+  return origLoad.call(this, req, ...rest);
+};
+
+// 가짜 Gemini: 묶음의 학생 라벨마다 결과를 돌려준다
+let GEMINI_CALLS = [];
+global.fetch = async (url, opt) => {
+  GEMINI_CALLS.push({ url, body: opt.body });
+  if (/models\?/.test(url)) return { status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] }] }) };
+  const prompt = JSON.parse(opt.body).contents[0].parts[0].text;
+  const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
+  const out = labels.length
+    ? { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 9, 근거: '"줄이자"라고 써서 주장 조건을 채웠습니다.' }, { 평가요소: '근거', 판정수준: '중', 점수: 2, 근거: '하나만 썼습니다.' }], 총평: '좋아요' }] })) }
+    : { 요소별: [], 총평: '연결 정상', 예상점수: 1 };
+  return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) };
+};
+
+const { api } = require('../index.js');
+let pass = 0, fail = 0;
+const ok = (c, m) => { if (c) pass++; else { fail++; console.log('FAIL:', m); } };
+const call = async (uid, fn, ...args) => (await api.run({ data: { fn, args }, auth: uid ? { uid } : null, rawRequest: {} }));
+const throws = async (p, re, m) => { try { await p; fail++; console.log('FAIL(no throw):', m); } catch (e) { if (re.test(e.message)) pass++; else { fail++; console.log('FAIL(wrong):', m, e.message); } } };
+
+const sPw = (n, p) => 'ESSAY|' + n.replace(/\s+/g, '') + '|' + p;
+const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '@s.essay.local';
+
+(async () => {
+  let b = await call(null, 'bootstrap');
+  ok(b.options.installed === false && b.session === null, '설치 전');
+  await call(null, 'setupFirstAdmin', 'pwoong', '오세웅', 'secret12');
+  await throws(call(null, 'setupFirstAdmin', 'x2', '다른', 'secret12'), /이미 설치/, '두 번째 설치 막음');
+  const su = fake.signIn('pwoong@t.essay.local', 'secret12');
+  ok(!!su, '최고관리자 로그인');
+  b = await call(su, 'bootstrap');
+  ok(b.session.isSuper && b.options.installed, '세션');
+
+  // 교사
+  await call(su, 'adminAddTeacher', '6-3', '김담임', '6-3', 'temp1234');
+  await throws(call(su, 'adminAddTeacher', '6-3', '박', 'park', 'temp1234'), /담임이 이미/, '담임 중복');
+  await throws(call(su, 'adminAddTeacher', '비담임', '박', 'P K', 'temp1234'), /아이디는/, '아이디 형식');
+  const t = fake.signIn('6-3@t.essay.local', 'temp1234');
+  b = await call(t, 'bootstrap');
+  ok(b.session.mustChange === true, '첫 로그인 비번 변경 필요');
+  await throws(call(t, 'teacherGetStudents'), /먼저 비밀번호/, '변경 전 막힘');
+  await throws(call(t, 'teacherAddStudent', '9', '누구', ''), /먼저 비밀번호/, '변경 전 계정 기능도 막힘');
+  await call(t, 'clearMustChange');
+  ok((await call(t, 'teacherGetStudents')).length === 0, '변경 후 사용');
+  const tl = await call(su, 'adminGetTeachers');
+  ok(tl.list.length === 2 && tl.list.some(x => x.아이디 === '6-3'), '교사 목록 아이디');
+
+  // 학생
+  const r1 = await call(t, 'teacherBulkAddStudents', '1, 김하늘\n2, 이바다\n3, 박구름, 1234\n3, 중복');
+  ok(r1.added === 3 && r1.skipped.length === 1, '일괄 등록 ' + JSON.stringify(r1));
+  ok(!!fake.signIn(sEmail('6-3', 1), sPw('김하늘', '6301')), '학생 기본 비번 6301');
+  ok(!fake.signIn(sEmail('6-3', 1), sPw('김하늘틀림', '6301')), '이름 틀리면 실패');
+  ok(!!fake.signIn(sEmail('6-3', 3), sPw('박구름', '1234')), '지정 비번');
+  const stus = await call(t, 'teacherGetStudents');
+  ok(stus.length === 3, '학생 목록');
+  const up = await call(t, 'teacherUpdateStudent', stus[1].학생ID, '2', '이 바다');
+  ok(up.비밀번호초기화 === false, '공백만 바뀐 이름은 그대로');
+  const up2 = await call(t, 'teacherUpdateStudent', stus[1].학생ID, '4', '이바다');
+  ok(up2.비밀번호초기화 && up2.비밀번호 === '6304', '번호 변경 → 비번 재설정');
+  ok(!!fake.signIn(sEmail('6-3', 4), sPw('이바다', '6304')), '바뀐 번호로 로그인');
+  await call(su, 'adminAddStudent', '6-1', '1', '다른반', '');
+  await throws(call(t, 'teacherResetStudentPasswordDefault', (await call(su, 'adminGetStudents', '6-1')).list[0].학생ID), /이 학급/, '다른 반 학생 막음');
+  ok((await call(t, 'teacherResetAllStudentPasswords')).count === 3, '반 전체 초기화');
+  ok(!!fake.signIn(sEmail('6-3', 3), sPw('박구름', '6303')), '초기화 후 6303');
+
+  // 평가
+  await call(su, 'adminAddSubject', '국어');
+  const subj = (await call(su, 'adminGetSubjects'))[0].교과ID;
+  const item = { 유형: '서술형', 배점: 5, 문항: '주장은?', 예시답안: '플라스틱을 줄이자', 글자수제한: 200, 루브릭: [
+    { 평가요소: '주장', 수준: '상', 기준내용: '주장을 썼다', 점수: 3 }, { 평가요소: '주장', 수준: '하', 기준내용: '없다', 점수: 0 },
+    { 평가요소: '근거', 수준: '상', 기준내용: '2개', 점수: 2 }, { 평가요소: '근거', 수준: '중', 기준내용: '1개', 점수: 1 }, { 평가요소: '근거', 수준: '하', 기준내용: '없음', 점수: 0 }] };
+  const ev = await call(su, 'adminSaveEvaluation', { 교과ID: subj, 평가명: '시험', 지문: '지문', 대상학급: ['6-3'], 공개여부: '공개', AI지문방식: '전체', 문항: [item] });
+  ok(!!ev.평가ID, '평가 저장');
+  const evId = ev.평가ID;
+  await call(su, 'adminSaveSettings', 'AIzaTESTKEY', 'gemini-3.6-flash');
+
+  // 학생 응시
+  const s1 = fake.signIn(sEmail('6-3', 1), sPw('김하늘', '6301'));
+  b = await call(s1, 'bootstrap');
+  ok(b.session.role === 'student' && b.session.number === '1', '학생 세션');
+  let lst = await call(s1, 'studentGetEvaluations');
+  ok(lst.list.length === 1 && !lst.list[0].제출여부, '학생 평가 목록');
+  const one = await call(s1, 'studentGetEvaluation', evId);
+  ok(!JSON.stringify(one).includes('플라스틱을 줄이자') && !JSON.stringify(one).includes('루브릭'), '예시답안·루브릭 숨김');
+  const qid = one.문항[0].문항ID;
+  await call(s1, 'studentSaveDraft', evId, { [qid]: '쓰는 중' });
+  ok((await call(s1, 'studentGetEvaluation', evId)).문항[0].작성중 === '쓰는 중', '임시저장');
+  await throws(call(s1, 'studentSubmitAnswer', evId, { [qid]: 'x'.repeat(201) }), /200자/, '글자 수 상한');
+  await call(s1, 'studentSubmitAnswer', evId, { [qid]: '플라스틱 사용을 줄이자' });
+  await throws(call(s1, 'studentSubmitAnswer', evId, { [qid]: '또' }), /이미 제출/, '두 번 제출 막음');
+  await throws(call(s1, 'teacherGetStudents'), /권한/, '학생은 교사 기능 불가');
+  const s3 = fake.signIn(sEmail('6-3', 3), sPw('박구름', '6303'));
+  await call(s3, 'studentSubmitAnswer', evId, { [qid]: '줄이자' });
+  ok(GEMINI_CALLS.length === 0, '자동 채점 꺼짐');
+
+  // 담임 채점
+  let sub = await call(t, 'teacherGetSubmissions', evId);
+  ok(sub.대기인원 === 2, '대기 2명');
+  const run = await call(t, 'teacherRunClassBatch', evId);
+  ok(run.processed === 2 && GEMINI_CALLS.length === 1, '한 번 호출로 2명 ' + JSON.stringify(run));
+  ok(!/김하늘|박구름/.test(GEMINI_CALLS[0].body), '이름 미전송');
+  const ans = await call(t, 'teacherGetStudentAnswers', evId, '1');
+  ok(ans.문항[0].AI예상점수 === 4 && ans.문항[0].상태 === 'AI평가완료', 'AI 점수 4 (9→3 보정) ' + ans.문항[0].AI예상점수);
+  await call(t, 'teacherConfirmScore', ans.문항[0].답안ID, 3, true, '근거 부족');
+  const rv = await call(su, 'adminGetAiReview', evId);
+  ok(rv.사례.length === 1 && rv.문항[0].통계.AI더높음 === 1, 'AI 점검');
+  const dash = await call(t, 'teacherDashboard');
+  ok(dash.요약.학생수 === 3, '대시보드');
+  const pdf = await call(t, 'teacherExportPdf', evId, '');
+  ok(pdf.count === 2 && /<html/.test(pdf.html) && !/AI/.test(pdf.html.replace(/<style>[^]*?<\/style>/, '')), 'PDF용 HTML');
+
+  // 다른 반 담임은 못 봄
+  await call(su, 'adminAddTeacher', '6-1', '최담임', 'choi61', 'temp1234');
+  const t1 = fake.signIn('choi61@t.essay.local', 'temp1234'); await call(t1, 'clearMustChange');
+  await throws(call(t1, 'teacherGetSubmissions', evId), /우리 반 대상/, '다른 반 평가 막음');
+
+  // 초기화·삭제
+  ok((await call(t, 'teacherResetAnswers', evId, '3')).students === 1, '교사 답안 초기화');
+  await throws(call(su, 'adminDeleteEvaluation', evId), /답안이/, '답안 있으면 평가 삭제 막음');
+
+  // 기존 자료 가져오기
+  const legacy = {
+    교사: [{ 교사ID: 'T-old', 학급: '6-5', 이름: '정담임', 권한: '교사' }, { 교사ID: 'T-old2', 학급: '비담임', 이름: '한관리', 권한: '관리자' }],
+    학생: [{ 학생ID: 'S-1', 학급: '6-5', 번호: '7', 이름: '강별' }],
+    교과: [{ 교과ID: 'C-x', 교과명: '사회', 등록일: '2026-10-01 09:00' }],
+    평가: [{ 평가ID: 'E-x', 교과ID: 'C-x', 평가명: '옛 평가', 대상학급: '전체', 공개여부: '비공개' }],
+    문항: [{ 문항ID: 'Q-x', 평가ID: 'E-x', 순서: 1, 유형: '서술형', 배점: 10, 문항: '옛 문항', 예시답안: '예' }],
+    루브릭: [],
+    답안: [{ 답안ID: 'A-x', 평가ID: 'E-x', 문항ID: 'Q-x', 학급: '6-5', 번호: '7', 이름: '강별', 답안: '옛 답', 제출시각: '2026-10-20 10:00', 상태: '확정', 확정점수: 8 }]
+  };
+  const imp = await call(su, 'importLegacy', legacy);
+  ok(imp.report.답안 === 1 && imp.report.학생 === 1 && imp.report.교사.length === 2, '가져오기 ' + JSON.stringify(imp.report));
+  const tOld = imp.report.교사.find(x => x.학급 === '6-5');
+  ok(tOld.아이디 === '6-5' && !!fake.signIn('6-5@t.essay.local', tOld.임시비밀번호), '옛 담임 로그인');
+  ok(!!fake.signIn(sEmail('6-5', 7), sPw('강별', '6507')), '옛 학생 로그인');
+  const evs = await call(su, 'adminGetEvaluations');
+  ok(evs.list.length === 2 && evs.list.some(e => e.평가명 === '옛 평가' && e.제출인원 === 1), '옛 평가 보임');
+  const imp2 = await call(su, 'importLegacy', legacy);
+  ok(imp2.report.학생 === 0 && imp2.report.교사.length === 0, '두 번 가져와도 계정 중복 없음 ' + JSON.stringify(imp2.report));
+  await throws(call(t, 'importLegacy', legacy), /최고관리자|관리자/, '담임은 가져오기 불가');
+
+  // 설정·진단
+  const st = await call(su, 'adminGetSettings');
+  ok(st.apiKeySet && st.grading.batchSize === 5, '설정');
+  ok((await call(su, 'adminTestGemini')).ok, 'Gemini 연결 테스트');
+  ok((await call(su, 'adminListModels')).models.length === 1, '모델 목록');
+  await throws(call(su, 'doGet'), /알 수 없는/, '막힌 함수');
+  await throws(call(su, 'readAll_'), /알 수 없는/, '내부 함수 막음');
+
+  console.log('통과', pass, '/ 실패', fail);
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error('중단:', e); process.exit(1); });

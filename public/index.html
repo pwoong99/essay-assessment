@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+  <title>서·논술형 평가 보조 시스템</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✏️</text></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+  <div id="topbar" class="topbar" style="display:none">
+    <div class="topbar-inner">
+      <div class="brand">
+        서·논술형 평가 보조
+        <small id="brandSub"></small>
+      </div>
+      <div class="topbar-spacer"></div>
+      <span class="who" id="who"></span>
+      <button class="ghost sm" id="switchBtn" style="display:none"></button>
+      <button class="ghost sm" id="pwBtn">비밀번호</button>
+      <button class="ghost sm" id="outBtn">로그아웃</button>
+    </div>
+  </div>
+
+  <div id="app"></div>
+
+  <div id="loading" class="on"><div class="spinner"></div></div>
+  <div id="toast"></div>
+  <div class="modal-back" id="modalBack">
+    <div class="modal">
+      <header><h3 id="modalTitle"></h3></header>
+      <div class="body" id="modalBody"></div>
+      <footer id="modalFoot"></footer>
+    </div>
+  </div>
+
+  <script type="module" src="js/boot.js"></script>
+  <script>
+    // boot.js(모듈)가 window.FB 를 만든 뒤 app.js 를 불러온다
+    (function load() {
+      function go() { var s = document.createElement('script'); s.src = 'app.js'; document.body.appendChild(s); }
+      if (window.FB) go(); else window.addEventListener('fb-ready', go, { once: true });
+    })();
+  </script>
+</body>
+</html>
