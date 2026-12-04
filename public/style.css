@@ -84,7 +84,7 @@
   /* ---------- 폼 ---------- */
   .field { margin-bottom: 14px; }
   .field > label { display: block; font-size: 13px; font-weight: 600; color: var(--text-soft); margin-bottom: 6px; }
-  input[type=text], input[type=password], input[type=number], select, textarea {
+  input[type=text], input[type=email], input[type=password], input[type=number], select, textarea {
     width: 100%; padding: 10px 12px; font-size: 15px; font-family: inherit;
     color: var(--text); background: #fff;
     border: 1px solid var(--line); border-radius: var(--radius-sm);

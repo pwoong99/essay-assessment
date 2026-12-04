@@ -25,7 +25,8 @@ async function login(email,pw){const uid=await post('/login',{email,pw});if(!uid
 window.FB={ready:Promise.resolve(),
  api:(fn,args)=>post('/api',{fn,args}),
  studentLogin:(c,n,name,pw)=>login('s-'+String(c).trim()+'-'+p2(n)+'@'+S,'ESSAY|'+nn(name)+'|'+pw),
- teacherLogin:(id,pw)=>login(String(id).trim().toLowerCase()+'@'+T,pw),
+ teacherLogin:async()=>sessionStorage.setItem('uid','g:'+(window.__GOOGLE||'pwoong99@gmail.com')),
+ currentEmail:()=>window.__GOOGLE||'',
  logout:async()=>sessionStorage.removeItem('uid'),
  changePassword:async(who,o,n)=>{const w=p=>who.student?'ESSAY|'+nn(who.name)+'|'+p:p;const r=await post('/chpw',{o:w(o),n:w(n)});if(!r)throw new Error('현재 비밀번호가 일치하지 않습니다.');}};
 window.dispatchEvent(new Event('fb-ready'));`;
@@ -40,7 +41,12 @@ http.createServer(async (req, res) => {
       let data;
       if (req.url === '/login') data = fake.signIn(b.email, b.pw);
       else if (req.url === '/chpw') { const u = fake.USERS.get(uid); data = !!(u && u.password === b.o); if (data) u.password = b.n; }
-      else data = await api.run({ data: b, auth: uid ? { uid } : null, rawRequest: {} });
+      else {
+        const auth = !uid ? null : uid.startsWith('g:')
+          ? { uid, token: { email: uid.slice(2), email_verified: true, firebase: { sign_in_provider: 'google.com' } } }
+          : { uid, token: { firebase: { sign_in_provider: 'password' } } };
+        data = await api.run({ data: b, auth, rawRequest: {} });
+      }
       return send(200, 'application/json', JSON.stringify({ data: data === undefined ? null : data }));
     } catch (e) { return send(200, 'application/json', JSON.stringify({ error: e.message })); }
   }

@@ -150,6 +150,7 @@ function paintTopbar() {
   if (!S.token) { bar.style.display = 'none'; return; }
   bar.style.display = '';
 
+  $('pwBtn').style.display = (S.role === 'student') ? '' : 'none';   // 선생님 비밀번호는 Google 계정에서 관리
   if (S.role === 'student') {
     $('brandSub').textContent = '학생';
     $('who').textContent = S.classroom + ' ' + S.number + '번 ' + S.name;
@@ -203,8 +204,7 @@ function askPasswordChange(forced) {
         if (val('pwNew') === val('pwOld')) { toast('지금과 다른 비밀번호로 정해 주세요.', true); return; }
         busy(true);
         FB.changePassword({ student: isStudent, name: S.name }, val('pwOld'), val('pwNew'))
-          .then(function () { return isStudent ? null : call('clearMustChange'); })
-          .then(function () {
+                    .then(function () {
             busy(false); closeModal(); toast('비밀번호를 변경했습니다.');
             if (forced) { S.mustChange = false; routeHome(); }
           })
@@ -304,55 +304,54 @@ function applyStudentSession(r) {
 function showTeacherLogin() {
   render(
     '<div class="login-wrap"><div class="login-card">' +
-      '<div class="login-title"><h1>선생님 로그인</h1><p>관리자에게 받은 아이디와 비밀번호를 입력하세요</p></div>' +
+      '<div class="login-title"><h1>선생님 로그인</h1><p>관리자에게 등록한 Google 계정으로 로그인합니다</p></div>' +
       '<div class="card">' +
-        '<div class="field"><label>아이디</label><input type="text" id="tId" autocomplete="username" autocapitalize="off" spellcheck="false"></div>' +
-        '<div class="field"><label>비밀번호</label><input type="password" id="tPw" autocomplete="current-password"></div>' +
-        '<button class="primary block" id="tLogin">로그인</button>' +
-        '<div class="hint center mt">아이디·비밀번호를 잊었으면 관리자에게 초기화를 부탁하세요.</div>' +
+        '<button class="primary block" id="tLogin">' + GOOGLE_ICON + ' Google 계정으로 로그인</button>' +
+        '<div class="hint center mt">처음이면 관리자에게 선생님의 Google 이메일을 알려 등록을 부탁하세요.</div>' +
         '<div class="center mt"><button class="ghost sm" id="tBack">← 처음으로</button></div>' +
       '</div>' +
     '</div></div>'
   );
   on('tBack', 'click', showLogin);
   on('tLogin', 'click', doTeacherLogin);
-  ['tId', 'tPw'].forEach(function (id) {
-    on(id, 'keydown', function (e) { if (e.key === 'Enter') doTeacherLogin(); });
-  });
 }
 
+var GOOGLE_ICON = '<svg width="16" height="16" viewBox="0 0 48 48" style="vertical-align:-3px;margin-right:6px;background:#fff;border-radius:50%;padding:1px">' +
+  '<path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.6l6.7-6.7C35.6 2.4 30.2 0 24 0 14.6 0 6.6 5.4 2.7 13.3l7.8 6C12.4 13.7 17.7 9.5 24 9.5z"/>' +
+  '<path fill="#4285F4" d="M46.1 24.6c0-1.6-.1-3.1-.4-4.6H24v9h12.4c-.5 2.9-2.2 5.3-4.6 6.9l7.4 5.7c4.3-4 6.9-9.9 6.9-17z"/>' +
+  '<path fill="#FBBC05" d="M10.5 28.7c-.5-1.4-.8-3-.8-4.7s.3-3.3.8-4.7l-7.8-6C1 16.6 0 20.2 0 24s1 7.4 2.7 10.7l7.8-6z"/>' +
+  '<path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.4-5.7c-2.1 1.4-4.8 2.3-8.5 2.3-6.3 0-11.6-4.2-13.5-10l-7.8 6C6.6 42.6 14.6 48 24 48z"/></svg>';
+
 function doTeacherLogin() {
-  if (!val('tId').trim() || !val('tPw')) { toast('아이디와 비밀번호를 입력하세요.', true); return; }
   busy(true);
-  FB.teacherLogin(val('tId'), val('tPw'))
+  FB.teacherLogin()
     .then(function () { return call('bootstrap'); })
     .then(function (b) {
       busy(false);
       var r = b.session;
-      if (!r || r.role === 'student') throw new Error('입력한 정보가 일치하지 않습니다.');
+      if (r && r.role === 'unregistered') {
+        FB.logout().catch(function () {});
+        modal('등록되지 않은 계정입니다',
+          '<p class="small"><b>' + esc(r.email) + '</b> 은(는) 아직 선생님으로 등록되지 않았습니다.</p>' +
+          '<p class="small mt">관리자에게 이 이메일 주소로 등록해 달라고 하세요. 다른 Google 계정이라면 다시 로그인하세요.</p>',
+          [{ label: '확인', kind: 'primary', onClick: closeModal }]);
+        return;
+      }
+      if (!r || r.role === 'student') throw new Error('선생님 계정이 아닙니다.');
       applyTeacherSession(r);
-      afterTeacherLogin();
+      routeHome();
     })
     .catch(function (e) { busy(false); FB.logout().catch(function () {}); toast(errMsg(e), true); });
 }
 
-function afterTeacherLogin() {
-  if (S.mustChange) {
-    render('<div class="wrap narrow" style="padding-top:60px"><div class="card center">' +
-      '<h2>비밀번호를 바꿔 주세요</h2><p class="card-sub mt">처음 로그인했거나 비밀번호가 초기화되었습니다.</p></div></div>');
-    askPasswordChange(true);
-    return;
-  }
-  routeHome();
-}
+function afterTeacherLogin() { routeHome(); }
 
 function applyTeacherSession(r) {
   S.token = LOGGED_IN;
   S.role = r.role;
   S.classroom = r.classroom;
   S.name = r.name;
-  S.loginId = r.loginId || '';
-  S.mustChange = !!r.mustChange;
+  S.email = r.email || '';
   S.isAdmin = !!r.isAdmin;
   S.isSuper = !!r.isSuper;
   S.isHomeroom = !!r.isHomeroom;
@@ -386,31 +385,29 @@ function routeHome() {
       if (!b.options.installed) { showSetup(); return; }
 
       var r = b.session;
-      if (!r) { FB.logout().catch(function () {}); showLogin(); return; }
+      if (!r || r.role === 'unregistered') { FB.logout().catch(function () {}); showLogin(); return; }
       if (r.role === 'student') { applyStudentSession(r); studentHome(); }
       else { applyTeacherSession(r); afterTeacherLogin(); }
     })
     .catch(function (e) { busy(false); toast(errMsg(e), true); showLogin(); });
 })();
 
-/** 처음 설치: 최고관리자(선생님 본인) 계정 만들기. 교사가 한 명도 없을 때만 된다 */
+/** 처음 설치: Google 로 로그인한 선생님 본인이 최고관리자가 된다. 교사가 한 명도 없을 때만 된다 */
 function showSetup() {
   render(
     '<div class="login-wrap"><div class="login-card">' +
       '<div class="login-title"><h1>처음 설정</h1><p>최고관리자(본인) 계정을 만듭니다. 한 번만 할 수 있습니다.</p></div>' +
       '<div class="card">' +
         '<div class="field"><label>이름</label><input type="text" id="suName"></div>' +
-        '<div class="field"><label>아이디</label><input type="text" id="suId" autocapitalize="off" spellcheck="false" placeholder="영문 소문자·숫자 3자 이상"></div>' +
-        '<div class="field"><label>비밀번호 (6자 이상)</label><input type="password" id="suPw"></div>' +
-        '<div class="field"><label>비밀번호 확인</label><input type="password" id="suPw2"></div>' +
-        '<button class="primary block" id="suGo">만들기</button>' +
+        '<button class="primary block" id="suGo">' + GOOGLE_ICON + ' Google 계정으로 로그인하고 만들기</button>' +
+        '<div class="hint mt">앞으로 이 Google 계정으로 관리자 화면에 들어옵니다.</div>' +
       '</div>' +
     '</div></div>');
   on('suGo', 'click', function () {
-    if (val('suPw') !== val('suPw2')) { toast('비밀번호가 서로 다릅니다.', true); return; }
+    if (!val('suName').trim()) { toast('이름을 입력하세요.', true); return; }
     busy(true);
-    call('setupFirstAdmin', val('suId'), val('suName'), val('suPw'))
-      .then(function () { return FB.teacherLogin(val('suId'), val('suPw')); })
+    FB.teacherLogin()
+      .then(function () { return call('setupFirstAdmin', val('suName')); })
       .then(function () { return call('bootstrap'); })
       .then(function (b) {
         busy(false);
@@ -419,10 +416,9 @@ function showSetup() {
         toast('최고관리자 계정을 만들었습니다.');
         routeHome();
       })
-      .catch(function (e) { busy(false); toast(errMsg(e), true); });
+      .catch(function (e) { busy(false); FB.logout().catch(function () {}); toast(errMsg(e), true); });
   });
 }
-
 
 /* ============================================================
  * 학생 화면
@@ -2542,18 +2538,17 @@ function avPaintTeachers(d) {
           '<div class="row">' +
             '<div class="field"><label>학급</label><select id="thCls">' + opt + '</select></div>' +
             '<div class="field"><label>이름</label><input type="text" id="thName"></div>' +
-            '<div class="field"><label>아이디</label><input type="text" id="thId" autocapitalize="off" spellcheck="false" placeholder="예) kim63, 6-3"></div>' +
-            '<div class="field"><label>임시 비밀번호</label><input type="text" id="thPw" placeholder="6자 이상"></div>' +
+            '<div class="field" style="flex:2"><label>Google 계정 이메일</label><input type="email" id="thEmail" autocapitalize="off" spellcheck="false" placeholder="예) teacher@gmail.com"></div>' +
             '<div class="field" style="flex:0 0 auto"><label>&nbsp;</label><button class="primary" id="thAdd">추가</button></div>' +
           '</div>' +
           '<div class="hint">한 학급에는 담임 한 명만 등록할 수 있습니다. 담임이 아닌 선생님은 ' + esc(d.noHomeroom) + '으로 등록하세요. ' +
-            '아이디와 임시 비밀번호를 선생님께 알려 드리면, 첫 로그인 때 비밀번호를 직접 바꾸게 됩니다.</div>' +
+            '선생님은 등록한 Google 계정으로 로그인합니다. 비밀번호는 따로 없습니다.</div>' +
         '</div>' +
 
         '<div class="card"><div class="card-head"><h2>교사 목록</h2><div class="spacer"></div>' +
           '<span class="badge">' + d.list.length + '명</span></div>' +
           '<div class="table-scroll"><table><thead><tr>' +
-            '<th>학급</th><th>이름</th><th>아이디</th><th>권한</th><th></th></tr></thead><tbody>';
+            '<th>학급</th><th>이름</th><th>Google 이메일</th><th>권한</th><th></th></tr></thead><tbody>';
 
       d.list.forEach(function (r) {
         var roleBadge = r.권한 === '최고관리자' ? '<span class="badge bad">최고관리자</span>'
@@ -2562,8 +2557,7 @@ function avPaintTeachers(d) {
         html += '<tr>' +
           '<td>' + esc(r.학급) + '</td>' +
           '<td><b>' + esc(r.이름) + '</b></td>' +
-          '<td class="small">' + esc(r.아이디 || '-') +
-            (r.비번변경필요 ? ' <span class="badge warn">첫 로그인 전</span>' : '') + '</td>' +
+          '<td class="small">' + (r.이메일 ? esc(r.이메일) : '<span class="badge warn">이메일 필요</span>') + '</td>' +
           '<td>' + roleBadge + '</td>' +
           '<td class="nowrap" style="text-align:right">' +
             (d.isSuper && r.권한 !== '최고관리자'
@@ -2571,8 +2565,7 @@ function avPaintTeachers(d) {
                 (r.권한 === '관리자' ? '관리자 해제' : '관리자 부여') + '</button>'
               : '') +
             '<button class="ghost sm" data-ted="' + esc(r.교사ID) + '" data-c="' + esc(r.학급) + '" data-n="' + esc(r.이름) + '">수정</button>' +
-            '<button class="ghost sm" data-tid="' + esc(r.교사ID) + '" data-i="' + esc(r.아이디 || '') + '" data-n="' + esc(r.이름) + '">아이디</button>' +
-            '<button class="ghost sm" data-tpw="' + esc(r.교사ID) + '" data-n="' + esc(r.이름) + '">비밀번호</button>' +
+            '<button class="ghost sm" data-tid="' + esc(r.교사ID) + '" data-i="' + esc(r.이메일 || '') + '" data-n="' + esc(r.이름) + '">이메일</button>' +
             (r.권한 === '최고관리자' ? '' : '<button class="ghost sm" data-tdel="' + esc(r.교사ID) + '" data-n="' + esc(r.이름) + '">삭제</button>') +
           '</td></tr>';
       });
@@ -2585,15 +2578,8 @@ function avPaintTeachers(d) {
 
       on('thAdd', 'click', function () {
         busy(true);
-        call('adminAddTeacher', S.token, val('thCls'), val('thName'), val('thId'), val('thPw'))
-          .then(function () {
-            busy(false);
-            modal('등록했습니다',
-              '<p class="small">선생님께 아래 정보를 알려 주세요. 첫 로그인 때 비밀번호를 바꾸게 됩니다.</p>' +
-              '<div class="panel mt"><div class="body prose">아이디: ' + esc(val('thId').trim().toLowerCase()) +
-              '\n임시 비밀번호: ' + esc(val('thPw')) + '</div></div>',
-              [{ label: '확인', kind: 'primary', onClick: function () { closeModal(); avTeachers(); } }]);
-          })
+        call('adminAddTeacher', S.token, val('thCls'), val('thName'), val('thEmail'))
+          .then(function () { busy(false); toast('등록했습니다. 선생님께 Google 계정으로 로그인하라고 알려 주세요.'); avTeachers(); })
           .catch(function (e) { busy(false); toast(errMsg(e), true); });
       });
 
@@ -2627,35 +2613,18 @@ function avPaintTeachers(d) {
         });
       });
 
-      Array.prototype.forEach.call(document.querySelectorAll('[data-tpw]'), function (el) {
-        el.addEventListener('click', function () {
-          modal(el.getAttribute('data-n') + ' 비밀번호 재설정',
-            '<div class="field"><label>임시 비밀번호 (6자 이상)</label><input type="text" id="tpwNew"></div>' +
-            '<div class="hint">선생님은 이 비밀번호로 로그인한 뒤 새 비밀번호로 바꾸게 됩니다.</div>',
-            [
-              { label: '취소', onClick: closeModal },
-              { label: '변경', kind: 'primary', onClick: function () {
-                busy(true);
-                call('adminResetTeacherPassword', S.token, el.getAttribute('data-tpw'), val('tpwNew'))
-                  .then(function () { busy(false); closeModal(); toast('임시 비밀번호로 바꿨습니다.'); avTeachers(); })
-                  .catch(function (e) { busy(false); toast(errMsg(e), true); });
-              } }
-            ]);
-        });
-      });
-
       Array.prototype.forEach.call(document.querySelectorAll('[data-tid]'), function (el) {
         el.addEventListener('click', function () {
-          modal(el.getAttribute('data-n') + ' 아이디 바꾸기',
-            '<div class="field"><label>새 아이디</label><input type="text" id="tidNew" autocapitalize="off" spellcheck="false" value="' +
+          modal(el.getAttribute('data-n') + ' Google 이메일',
+            '<div class="field"><label>Google 계정 이메일</label><input type="email" id="tidNew" autocapitalize="off" spellcheck="false" value="' +
               esc(el.getAttribute('data-i')) + '"></div>' +
-            '<div class="hint">영문 소문자·숫자·.-_ 3~30자. 비밀번호는 그대로입니다.</div>',
+            '<div class="hint">선생님이 로그인할 Google 계정입니다. 바꾸면 예전 계정으로는 들어올 수 없습니다.</div>',
             [
               { label: '취소', onClick: closeModal },
-              { label: '변경', kind: 'primary', onClick: function () {
+              { label: '저장', kind: 'primary', onClick: function () {
                 busy(true);
-                call('adminSetTeacherLoginId', S.token, el.getAttribute('data-tid'), val('tidNew'))
-                  .then(function () { busy(false); closeModal(); toast('아이디를 바꿨습니다.'); avTeachers(); })
+                call('adminSetTeacherEmail', S.token, el.getAttribute('data-tid'), val('tidNew'))
+                  .then(function () { busy(false); closeModal(); toast('이메일을 저장했습니다.'); avTeachers(); })
                   .catch(function (e) { busy(false); toast(errMsg(e), true); });
               } }
             ]);
@@ -2678,25 +2647,20 @@ function avPaintTeachers(d) {
   });
 }
 
-/** 가져오기 결과 — 선생님 아이디·임시 비밀번호는 이때만 볼 수 있다 */
+/** 가져오기 결과 */
 function showImportReport(rep) {
   var rows = (rep.교사 || []).map(function (t) {
-    return '<tr><td>' + esc(t.학급) + '</td><td><b>' + esc(t.이름) + '</b></td><td>' + esc(t.아이디) + '</td><td>' +
-      (t.오류 ? '<span class="badge bad">' + esc(t.오류) + '</span>' : esc(t.임시비밀번호)) + '</td></tr>';
+    return '<tr><td>' + esc(t.학급) + '</td><td><b>' + esc(t.이름) + '</b></td><td>' +
+      (t.오류 ? '<span class="badge bad">' + esc(t.오류) + '</span>' : esc(t.권한)) + '</td></tr>';
   }).join('');
-  var text = (rep.교사 || []).filter(function (t) { return !t.오류; }).map(function (t) {
-    return t.학급 + '\t' + t.이름 + '\t' + t.아이디 + '\t' + t.임시비밀번호;
-  }).join('\n');
   modal('가져오기를 마쳤습니다',
     '<p class="small">교과 ' + rep.교과 + ' · 평가 ' + rep.평가 + ' · 문항 ' + rep.문항 + ' · 루브릭 ' + rep.루브릭 +
     ' · 답안 ' + rep.답안 + '건, 학생 ' + rep.학생 + '명' + (rep.학생건너뜀 ? ' (건너뜀 ' + rep.학생건너뜀 + '명)' : '') + '</p>' +
     (rows
-      ? '<div class="notice warn mt">아래 선생님 아이디·임시 비밀번호는 <b>지금만</b> 볼 수 있습니다. [복사]로 저장해 두세요.</div>' +
-        '<div class="table-scroll"><table><thead><tr><th>학급</th><th>이름</th><th>아이디</th><th>임시 비밀번호</th></tr></thead><tbody>' +
-        rows + '</tbody></table></div>'
-      : '<p class="small muted mt">새로 만든 선생님 계정은 없습니다.</p>'),
-    [].concat(text ? [{ label: '복사', onClick: function () { copyText('학급\t이름\t아이디\t임시비밀번호\n' + text); } }] : [],
-      [{ label: '확인', kind: 'primary', onClick: function () { closeModal(); dropViewCache(); } }]));
+      ? '<div class="notice warn mt">새로 옮긴 선생님입니다. [교사 관리]에서 선생님마다 <b>Google 이메일</b>을 넣어야 로그인할 수 있습니다.</div>' +
+        '<div class="table-scroll"><table><thead><tr><th>학급</th><th>이름</th><th>권한</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+      : '<p class="small muted mt">새로 옮긴 선생님 계정은 없습니다.</p>'),
+    [{ label: '확인', kind: 'primary', onClick: function () { closeModal(); dropViewCache(); } }]);
 }
 
 /* ----------------------------------------------------------
@@ -2778,7 +2742,7 @@ function avSettings() {
                 '교과·평가·문항·루브릭·답안(AI 평가, 확정 점수, 교사 의견 포함)이 그대로 옮겨집니다. ' +
                 '여러 번 가져와도 같은 자료가 겹쳐 생기지 않습니다.</div>' +
               '<div class="notice warn">학생 비밀번호는 모두 <b>학년반번호</b>(예: 6-3 1번 → 6301)로 시작합니다. ' +
-                '선생님들은 아이디와 임시 비밀번호가 새로 만들어지니, 가져온 뒤 나오는 표를 꼭 저장해 두세요.</div>' +
+                '선생님은 이름·학급·권한만 옮겨지니, 가져온 뒤 [교사 관리]에서 선생님마다 Google 이메일을 넣어 주세요.</div>' +
               '<div class="row" style="align-items:center">' +
                 '<input type="file" id="impFile" accept=".json,application/json">' +
                 '<div style="flex:0 0 auto"><button class="primary" id="impGo">가져오기</button></div>' +

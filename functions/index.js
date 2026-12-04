@@ -210,32 +210,38 @@ async function prepare(fn, me) {
  * 로그인 사용자 → 앱스스크립트 세션 모양
  * ========================================================== */
 
-async function whoAmI(uid) {
-  if (!uid) return null;
-  const t = await db.collection('teachers').doc(uid).get();
-  if (t.exists) {
-    const r = t.data();
-    return {
-      type: 'teacher', teacherId: uid, classroom: r['학급'], name: r['이름'], role: r['권한'],
-      loginId: r['아이디'] || '', mustChange: r['비번변경필요'] === '예'
-    };
+/**
+ * 선생님: Google 로그인 → 확인된 이메일로 교사 명단에서 찾는다
+ * 학생: 학급·번호·이름·비밀번호 로그인 → 학생 문서(uid)
+ */
+async function whoAmI(auth) {
+  if (!auth) return null;
+  const tok = auth.token || {};
+  const provider = tok.firebase && tok.firebase.sign_in_provider;
+  if (provider === 'google.com' && tok.email && tok.email_verified !== false) {
+    const email = String(tok.email).toLowerCase();
+    const q = await db.collection('teachers').where('이메일', '==', email).limit(1).get();
+    if (q.empty) return { type: 'unregistered', email };
+    const d = q.docs[0];
+    const r = d.data();
+    return { type: 'teacher', teacherId: d.id, classroom: r['학급'], name: r['이름'], role: r['권한'], email };
   }
-  const s = await db.collection('students').doc(uid).get();
+  const s = await db.collection('students').doc(auth.uid).get();
   if (s.exists) {
     const r = s.data();
-    return { type: 'student', studentId: uid, classroom: r['학급'], number: String(r['번호']), name: r['이름'] };
+    return { type: 'student', studentId: auth.uid, classroom: r['학급'], number: String(r['번호']), name: r['이름'] };
   }
   return null;
 }
 
 function sessionInfo(me) {
   if (!me) return null;
+  if (me.type === 'unregistered') return { ok: false, role: 'unregistered', email: me.email };
   if (me.type === 'student') {
     return { ok: true, role: 'student', classroom: me.classroom, number: me.number, name: me.name };
   }
   return {
-    ok: true, role: me.role, classroom: me.classroom, name: me.name, loginId: me.loginId,
-    mustChange: me.mustChange,
+    ok: true, role: me.role, classroom: me.classroom, name: me.name, email: me.email,
     isAdmin: me.role === ctx.ROLE_ADMIN || me.role === ctx.ROLE_SUPER,
     isSuper: me.role === ctx.ROLE_SUPER,
     isHomeroom: me.classroom !== ctx.NO_HOMEROOM
@@ -256,29 +262,21 @@ function needHomeroom(me) {
 }
 
 /* ============================================================
- * 계정 규칙 (화면 js/auth-rules.js 와 같아야 한다)
+ * 계정 규칙 (학생 로그인은 화면 js/boot.js 와 같아야 한다)
  * ========================================================== */
 
-const T_DOMAIN = 't.essay.local';
 const S_DOMAIN = 's.essay.local';
 
 function normName(s) { return String(s == null ? '' : s).replace(/\s+/g, ''); }
 function pad2(n) { const s = String(n).trim(); return /^\d+$/.test(s) ? String(Number(s)).padStart(2, '0') : s; }
-function teacherEmail(loginId) { return String(loginId).trim().toLowerCase() + '@' + T_DOMAIN; }
 function studentEmail(cls, num) { return 's-' + String(cls).trim() + '-' + pad2(num) + '@' + S_DOMAIN; }
 /** 학생 비밀번호는 이름까지 묶어 저장한다. 그래서 이름이 틀리면 로그인되지 않는다 */
 function studentAuthPw(name, pw) { return 'ESSAY|' + normName(name) + '|' + String(pw); }
 
-function checkLoginId(id) {
-  const v = String(id || '').trim().toLowerCase();
-  if (!/^[a-z0-9][a-z0-9._-]{2,29}$/.test(v)) {
-    throw new Error('아이디는 영문 소문자·숫자·.-_ 로 3~30자로 정해 주세요. (예: kim63, 6-3)');
-  }
+function checkEmail(email) {
+  const v = String(email || '').trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v)) throw new Error('선생님이 로그인할 Google 계정 이메일을 정확히 입력하세요.');
   return v;
-}
-function checkTeacherPw(pw) {
-  if (!pw || String(pw).length < 6) throw new Error('선생님 비밀번호는 6자 이상이어야 합니다.');
-  return String(pw);
 }
 function checkStudentPw(pw) {
   if (!pw || String(pw).length < 4) throw new Error('비밀번호는 4자 이상이어야 합니다.');
@@ -297,23 +295,22 @@ function defaultStudentPw(cls, num) { return ctx.defaultStudentPassword_(cls, nu
 
 async function allTeachers() { return (await db.collection('teachers').get()).docs.map(toRow); }
 
-async function createTeacherAccount({ loginId, name, classroom, password, role, mustChange }) {
-  const id = checkLoginId(loginId);
+async function createTeacher({ email, name, classroom, role }) {
   const nm = String(name || '').trim();
   if (!nm) throw new Error('이름을 입력하세요.');
-  checkTeacherPw(password);
+  const em = email ? checkEmail(email) : '';
   const teachers = await allTeachers();
-  if (teachers.some(t => String(t['아이디'] || '').toLowerCase() === id)) throw new Error('이미 쓰는 아이디입니다: ' + id);
+  if (em && teachers.some(t => String(t['이메일'] || '').toLowerCase() === em)) throw new Error('이미 등록된 이메일입니다: ' + em);
   if (classroom !== ctx.NO_HOMEROOM && teachers.some(t => t['학급'] === classroom)) {
     throw new Error(classroom + ' 담임이 이미 등록되어 있습니다.');
   }
-  const user = await fbAuth.createUser({ email: teacherEmail(id), password: String(password), displayName: nm });
-  await db.collection('teachers').doc(user.uid).set({
-    '교사ID': user.uid, '학급': classroom, '이름': nm, '비밀번호해시': '', '권한': role,
-    '등록일': fmtKst(new Date()), '아이디': id, '비번변경필요': mustChange ? '예' : ''
+  const id = ctx.newId_('T');
+  await db.collection('teachers').doc(id).set({
+    '교사ID': id, '학급': classroom, '이름': nm, '비밀번호해시': '', '권한': role,
+    '등록일': fmtKst(new Date()), '이메일': em
   });
   await bumpCatalog();
-  return user.uid;
+  return id;
 }
 
 async function studentsOfClass(cls) {
@@ -344,17 +341,12 @@ async function studentInClass(cls, studentId) {
 }
 
 const ACCOUNT = {
-  async setupFirstAdmin(me, loginId, name, password) {
+  /** 처음 설치: Google 로 로그인한 사람이 최고관리자가 된다. 교사가 한 명도 없을 때만 */
+  async setupFirstAdmin(me, name) {
+    if (!me || me.type !== 'unregistered') throw new Error('먼저 Google 계정으로 로그인하세요.');
     const teachers = await allTeachers();
-    if (teachers.length) throw new Error('이미 설치되어 있습니다. 관리자에게 계정을 받으세요.');
-    await createTeacherAccount({ loginId, name, classroom: ctx.NO_HOMEROOM, password, role: ctx.ROLE_SUPER, mustChange: false });
-    return { ok: true, email: teacherEmail(loginId) };
-  },
-
-  async clearMustChange(me) {
-    needTeacher(me);
-    await db.collection('teachers').doc(me.teacherId).set({ '비번변경필요': '' }, { merge: true });
-    await bumpCatalog();
+    if (teachers.length) throw new Error('이미 설치되어 있습니다. 관리자에게 등록을 부탁하세요.');
+    await createTeacher({ email: me.email, name, classroom: ctx.NO_HOMEROOM, role: ctx.ROLE_SUPER });
     return { ok: true };
   },
 
@@ -363,8 +355,7 @@ const ACCOUNT = {
   async adminGetTeachers(me) {
     needAdmin(me);
     const list = (await allTeachers()).map(r => ({
-      교사ID: r['교사ID'] || r._row, 학급: r['학급'], 이름: r['이름'], 권한: r['권한'],
-      아이디: r['아이디'] || '', 비번변경필요: r['비번변경필요'] === '예'
+      교사ID: r['교사ID'] || r._row, 학급: r['학급'], 이름: r['이름'], 권한: r['권한'], 이메일: r['이메일'] || ''
     }));
     list.sort((a, b) => {
       const ia = ctx.CLASS_LIST.indexOf(a.학급), ib = ctx.CLASS_LIST.indexOf(b.학급);
@@ -373,36 +364,24 @@ const ACCOUNT = {
     return { isSuper: me.role === ctx.ROLE_SUPER, classes: ctx.CLASS_LIST, noHomeroom: ctx.NO_HOMEROOM, list };
   },
 
-  async adminAddTeacher(me, classroom, name, loginId, password) {
+  async adminAddTeacher(me, classroom, name, email) {
     needAdmin(me);
     const cls = String(classroom || '').trim();
     if (ctx.CLASS_LIST.indexOf(cls) < 0 && cls !== ctx.NO_HOMEROOM) throw new Error('학급을 올바르게 선택하세요.');
-    await createTeacherAccount({ loginId, name, classroom: cls, password, role: ctx.ROLE_TEACHER, mustChange: true });
+    await createTeacher({ email: checkEmail(email), name, classroom: cls, role: ctx.ROLE_TEACHER });
     return { ok: true };
   },
 
-  async adminResetTeacherPassword(me, teacherId, newPassword) {
+  async adminSetTeacherEmail(me, teacherId, email) {
     needAdmin(me);
+    const em = checkEmail(email);
     const d = await db.collection('teachers').doc(String(teacherId)).get();
     if (!d.exists) throw new Error('교사를 찾을 수 없습니다.');
     if (d.data()['권한'] === ctx.ROLE_SUPER && me.role !== ctx.ROLE_SUPER) throw new Error('최고관리자만 할 수 있습니다.');
-    checkTeacherPw(newPassword);
-    await fbAuth.updateUser(d.id, { password: String(newPassword) });
-    await d.ref.set({ '비번변경필요': d.id === me.teacherId ? '' : '예' }, { merge: true });
-    await bumpCatalog();
-    return { ok: true };
-  },
-
-  async adminSetTeacherLoginId(me, teacherId, loginId) {
-    needAdmin(me);
-    const id = checkLoginId(loginId);
-    const d = await db.collection('teachers').doc(String(teacherId)).get();
-    if (!d.exists) throw new Error('교사를 찾을 수 없습니다.');
-    if (d.data()['권한'] === ctx.ROLE_SUPER && me.role !== ctx.ROLE_SUPER) throw new Error('최고관리자만 할 수 있습니다.');
+    if (d.id === me.teacherId) throw new Error('본인 이메일은 바꿀 수 없습니다. (바꾸면 바로 로그인이 끊깁니다)');
     const teachers = await allTeachers();
-    if (teachers.some(t => t._row !== d.id && String(t['아이디'] || '').toLowerCase() === id)) throw new Error('이미 쓰는 아이디입니다: ' + id);
-    await fbAuth.updateUser(d.id, { email: teacherEmail(id) });
-    await d.ref.set({ '아이디': id }, { merge: true });
+    if (teachers.some(t => t._row !== d.id && String(t['이메일'] || '').toLowerCase() === em)) throw new Error('이미 등록된 이메일입니다: ' + em);
+    await d.ref.set({ '이메일': em }, { merge: true });
     await bumpCatalog();
     return { ok: true };
   },
@@ -413,7 +392,6 @@ const ACCOUNT = {
     if (!d.exists) throw new Error('교사를 찾을 수 없습니다.');
     if (d.data()['권한'] === ctx.ROLE_SUPER) throw new Error('최고관리자 계정은 삭제할 수 없습니다.');
     if (d.id === me.teacherId) throw new Error('본인 계정은 삭제할 수 없습니다.');
-    try { await fbAuth.deleteUser(d.id); } catch (e) { /* 이미 없음 */ }
     await d.ref.delete();
     await bumpCatalog();
     return { ok: true };
@@ -521,7 +499,7 @@ async function deleteStudent(cls, studentId) {
  *   스프레드시트의 시트별 행을 그대로 받는다: { 교사:[], 학생:[], 교과:[], 평가:[], 문항:[], 루브릭:[], 답안:[] }
  *   - 교과·평가·문항·루브릭·답안: 같은 ID 로 그대로 옮긴다 (여러 번 해도 같은 결과)
  *   - 학생: 로그인 계정을 새로 만든다. 비밀번호는 학년반번호로 시작한다
- *   - 교사: 아이디와 임시 비밀번호를 만들어 돌려준다. 첫 로그인 때 비밀번호를 바꾼다
+ *   - 교사: 이름·학급·권한만 옮긴다. Google 이메일은 관리자가 교사 관리에서 넣는다
  * ========================================================== */
 
 async function importLegacy(me, data) {
@@ -570,27 +548,21 @@ async function importLegacy(me, data) {
     } catch (e) { report.학생건너뜀++; }
   }
 
-  // 교사
+  // 교사: Google 이메일은 예전 자료에 없으므로 이름·학급만 옮기고, 이메일은 관리자가 [이메일]로 넣는다
   const teachers = await allTeachers();
-  const used = new Set(teachers.map(t => String(t['아이디'] || '').toLowerCase()));
-  let staffNo = 1;
   for (const r of (Array.isArray(data['교사']) ? data['교사'] : [])) {
     const nm = String(r['이름'] || '').trim();
-    const cls = String(r['학급'] || '').trim();
+    const cls = String(r['학급'] || '').trim() || ctx.NO_HOMEROOM;
     if (!nm) continue;
     if (teachers.some(t => normName(t['이름']) === normName(nm) && t['학급'] === cls)) continue;   // 이미 있음
     if (cls !== ctx.NO_HOMEROOM && teachers.some(t => t['학급'] === cls)) continue;
-    let id = cls !== ctx.NO_HOMEROOM ? cls : '';
-    while (!id || used.has(id)) id = 'staff' + (staffNo++);
-    used.add(id);
-    const temp = 'essay' + String(crypto.randomInt(1000, 9999));
     const role = r['권한'] === ctx.ROLE_SUPER ? ctx.ROLE_ADMIN : (r['권한'] || ctx.ROLE_TEACHER);
     try {
-      await createTeacherAccount({ loginId: id, name: nm, classroom: cls || ctx.NO_HOMEROOM, password: temp, role, mustChange: true });
-      teachers.push({ 이름: nm, 학급: cls, 아이디: id });
-      report.교사.push({ 이름: nm, 학급: cls, 아이디: id, 임시비밀번호: temp, 권한: role });
+      await createTeacher({ email: '', name: nm, classroom: cls, role });
+      teachers.push({ 이름: nm, 학급: cls });
+      report.교사.push({ 이름: nm, 학급: cls, 권한: role });
     } catch (e) {
-      report.교사.push({ 이름: nm, 학급: cls, 아이디: id, 오류: e.message });
+      report.교사.push({ 이름: nm, 학급: cls, 오류: e.message });
     }
   }
 
@@ -609,11 +581,12 @@ exports.api = onCall({ concurrency: 1, timeoutSeconds: 540, memory: '512MiB' }, 
   const args = Array.isArray(req.data && req.data.args) ? req.data.args : [];
   if (!/^[a-zA-Z]+$/.test(fn)) throw new HttpsError('invalid-argument', '알 수 없는 요청입니다.');
 
-  const uid = req.auth ? req.auth.uid : null;
   let me = null;
   try {
-    me = uid ? await whoAmI(uid) : null;
-    if (!me && !OPEN_FNS.has(fn)) throw new Error('로그인이 필요합니다.');
+    me = await whoAmI(req.auth);
+    if ((!me || me.type === 'unregistered') && !OPEN_FNS.has(fn)) {
+      throw new Error(me ? '등록되지 않은 Google 계정입니다: ' + me.email + ' — 관리자에게 이 주소로 등록해 달라고 하세요.' : '로그인이 필요합니다.');
+    }
 
     if (fn === 'bootstrap') {
       const teachers = await db.collection('teachers').limit(1).get();
@@ -622,9 +595,6 @@ exports.api = onCall({ concurrency: 1, timeoutSeconds: 540, memory: '512MiB' }, 
         session: sessionInfo(me)
       };
     }
-
-    // 비밀번호를 바꾸라는 표시가 있는 선생님은 다른 기능을 쓸 수 없다
-    if (me && me.mustChange && fn !== 'clearMustChange') throw new Error('먼저 비밀번호를 바꿔 주세요.');
 
     if (ACCOUNT[fn]) return await ACCOUNT[fn](me, ...args);
 
@@ -654,5 +624,5 @@ const BLOCKED = new Set([
   'doGet', 'include', 'setup', 'resetEvaluationData', 'resetEverything', 'setGeminiApiKey', 'showDiagnostics',
   'listModelsFromEditor', 'testGeminiFromEditor', 'installRetryTrigger', 'retryPendingEvaluations',
   'loginStudent', 'loginTeacher', 'restoreSession', 'changeMyPassword',
-  'adminAddTeacher', 'adminResetTeacherPassword', 'adminDeleteTeacher'
+  'adminAddTeacher', 'adminResetTeacherPassword', 'adminDeleteTeacher', 'clearMustChange'
 ]);

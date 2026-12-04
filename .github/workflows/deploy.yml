@@ -69,8 +69,14 @@ jobs:
           fi
           R=$(curl -s -X PATCH "${H[@]}" "$BASE/config?updateMask=signIn.email.enabled,signIn.email.passwordRequired" \
             -d '{"signIn":{"email":{"enabled":true,"passwordRequired":true}}}')
+          G=$(curl -s "${H[@]}" "$BASE/defaultSupportedIdpConfigs/google.com")
+          if echo "$G" | jq -e '.enabled == true' > /dev/null 2>&1; then
+            echo "Google 로그인: 켜짐"
+          else
+            echo "::warning title=Google 로그인 꺼짐::선생님·관리자는 Google 로 로그인합니다. Firebase 콘솔 → Authentication → 로그인 방법 → Google 을 사용 설정해 주세요."
+          fi
           if echo "$R" | jq -e '.signIn.email.enabled == true' > /dev/null 2>&1; then
-            echo "이메일/비밀번호 로그인: 켜짐"
+            echo "이메일/비밀번호 로그인(학생): 켜짐"
           else
             echo "::warning title=로그인 설정::자동으로 켜지 못했습니다. Firebase 콘솔 → Authentication → 로그인 방법 → 이메일/비밀번호를 켜 주세요. $(echo "$R" | head -c 300)"
           fi

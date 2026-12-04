@@ -24,7 +24,13 @@ global.fetch = async (url, opt) => {
 const { api } = require('../index.js');
 let pass = 0, fail = 0;
 const ok = (c, m) => { if (c) pass++; else { fail++; console.log('FAIL:', m); } };
-const call = async (uid, fn, ...args) => (await api.run({ data: { fn, args }, auth: uid ? { uid } : null, rawRequest: {} }));
+const G = email => ({ google: email });
+const call = async (who, fn, ...args) => {
+  let auth = null;
+  if (who && who.google) auth = { uid: 'g-' + who.google, token: { email: who.google, email_verified: true, firebase: { sign_in_provider: 'google.com' } } };
+  else if (who) auth = { uid: who, token: { firebase: { sign_in_provider: 'password' } } };
+  return api.run({ data: { fn, args }, auth, rawRequest: {} });
+};
 const throws = async (p, re, m) => { try { await p; fail++; console.log('FAIL(no throw):', m); } catch (e) { if (re.test(e.message)) pass++; else { fail++; console.log('FAIL(wrong):', m, e.message); } } };
 
 const sPw = (n, p) => 'ESSAY|' + n.replace(/\s+/g, '') + '|' + p;
@@ -33,26 +39,27 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
 (async () => {
   let b = await call(null, 'bootstrap');
   ok(b.options.installed === false && b.session === null, '설치 전');
-  await call(null, 'setupFirstAdmin', 'pwoong', '오세웅', 'secret12');
-  await throws(call(null, 'setupFirstAdmin', 'x2', '다른', 'secret12'), /이미 설치/, '두 번째 설치 막음');
-  const su = fake.signIn('pwoong@t.essay.local', 'secret12');
-  ok(!!su, '최고관리자 로그인');
+  await throws(call(null, 'setupFirstAdmin', '오세웅'), /Google/, '로그인 없이 설치 막음');
+  const su = G('pwoong99@gmail.com');
+  b = await call(su, 'bootstrap');
+  ok(b.session.role === 'unregistered', '등록 전 구글 계정');
+  await call(su, 'setupFirstAdmin', '오세웅');
+  await throws(call(G('other@gmail.com'), 'setupFirstAdmin', '다른'), /이미 설치/, '두 번째 설치 막음');
   b = await call(su, 'bootstrap');
   ok(b.session.isSuper && b.options.installed, '세션');
+  await throws(call(G('stranger@gmail.com'), 'teacherGetStudents'), /등록되지 않은/, '미등록 계정 막음');
 
   // 교사
-  await call(su, 'adminAddTeacher', '6-3', '김담임', '6-3', 'temp1234');
-  await throws(call(su, 'adminAddTeacher', '6-3', '박', 'park', 'temp1234'), /담임이 이미/, '담임 중복');
-  await throws(call(su, 'adminAddTeacher', '비담임', '박', 'P K', 'temp1234'), /아이디는/, '아이디 형식');
-  const t = fake.signIn('6-3@t.essay.local', 'temp1234');
+  await call(su, 'adminAddTeacher', '6-3', '김담임', 'Kim63@Gmail.com');
+  await throws(call(su, 'adminAddTeacher', '6-3', '박', 'park@gmail.com'), /담임이 이미/, '담임 중복');
+  await throws(call(su, 'adminAddTeacher', '비담임', '박', 'park'), /이메일/, '이메일 형식');
+  await throws(call(su, 'adminAddTeacher', '비담임', '박', 'kim63@gmail.com'), /이미 등록된 이메일/, '이메일 중복');
+  const t = G('kim63@gmail.com');
   b = await call(t, 'bootstrap');
-  ok(b.session.mustChange === true, '첫 로그인 비번 변경 필요');
-  await throws(call(t, 'teacherGetStudents'), /먼저 비밀번호/, '변경 전 막힘');
-  await throws(call(t, 'teacherAddStudent', '9', '누구', ''), /먼저 비밀번호/, '변경 전 계정 기능도 막힘');
-  await call(t, 'clearMustChange');
-  ok((await call(t, 'teacherGetStudents')).length === 0, '변경 후 사용');
+  ok(b.session.classroom === '6-3' && !b.session.isAdmin, '담임 로그인');
+  ok((await call(t, 'teacherGetStudents')).length === 0, '담임 기능');
   const tl = await call(su, 'adminGetTeachers');
-  ok(tl.list.length === 2 && tl.list.some(x => x.아이디 === '6-3'), '교사 목록 아이디');
+  ok(tl.list.length === 2 && tl.list.some(x => x.이메일 === 'kim63@gmail.com'), '교사 목록 이메일');
 
   // 학생
   const r1 = await call(t, 'teacherBulkAddStudents', '1, 김하늘\n2, 이바다\n3, 박구름, 1234\n3, 중복');
@@ -119,8 +126,8 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   ok(pdf.count === 2 && /<html/.test(pdf.html) && !/AI/.test(pdf.html.replace(/<style>[^]*?<\/style>/, '')), 'PDF용 HTML');
 
   // 다른 반 담임은 못 봄
-  await call(su, 'adminAddTeacher', '6-1', '최담임', 'choi61', 'temp1234');
-  const t1 = fake.signIn('choi61@t.essay.local', 'temp1234'); await call(t1, 'clearMustChange');
+  await call(su, 'adminAddTeacher', '6-1', '최담임', 'choi61@gmail.com');
+  const t1 = G('choi61@gmail.com');
   await throws(call(t1, 'teacherGetSubmissions', evId), /우리 반 대상/, '다른 반 평가 막음');
 
   // 초기화·삭제
@@ -139,8 +146,10 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   };
   const imp = await call(su, 'importLegacy', legacy);
   ok(imp.report.답안 === 1 && imp.report.학생 === 1 && imp.report.교사.length === 2, '가져오기 ' + JSON.stringify(imp.report));
-  const tOld = imp.report.교사.find(x => x.학급 === '6-5');
-  ok(tOld.아이디 === '6-5' && !!fake.signIn('6-5@t.essay.local', tOld.임시비밀번호), '옛 담임 로그인');
+  const tOld = (await call(su, 'adminGetTeachers')).list.find(x => x.학급 === '6-5');
+  ok(tOld && tOld.이메일 === '', '옛 담임은 이메일 없이 옮겨짐');
+  await call(su, 'adminSetTeacherEmail', tOld.교사ID, 'jung65@gmail.com');
+  ok((await call(G('jung65@gmail.com'), 'bootstrap')).session.classroom === '6-5', '이메일 넣은 뒤 로그인');
   ok(!!fake.signIn(sEmail('6-5', 7), sPw('강별', '6507')), '옛 학생 로그인');
   const evs = await call(su, 'adminGetEvaluations');
   ok(evs.list.length === 2 && evs.list.some(e => e.평가명 === '옛 평가' && e.제출인원 === 1), '옛 평가 보임');
