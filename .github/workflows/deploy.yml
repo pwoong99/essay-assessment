@@ -44,10 +44,11 @@ jobs:
         with:
           credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
 
-      - name: 웹 앱 연결값 채우기
+      - name: 웹 앱 연결값 채우기 (비어 있을 때만)
         shell: bash
         run: |
           set -euo pipefail
+          if ! grep -q 'PASTE_' public/js/firebase-config.js; then echo "연결값이 이미 들어 있습니다."; exit 0; fi
           FB="npx --yes firebase-tools@13"
           APP_ID=$($FB apps:list WEB --project "$PROJECT" --json | jq -r '.result[0].appId // empty')
           if [ -z "$APP_ID" ]; then
