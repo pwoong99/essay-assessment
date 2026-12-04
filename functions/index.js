@@ -641,6 +641,9 @@ exports.api = onCall({ concurrency: 1, timeoutSeconds: 540, memory: '512MiB' }, 
     }
   } catch (err) {
     if (err instanceof HttpsError) throw err;
+    if (/no configuration corresponding|CONFIGURATION_NOT_FOUND/i.test(String(err && err.message))) {
+      throw new HttpsError('failed-precondition', 'Firebase 로그인 기능(Authentication)이 아직 켜져 있지 않습니다. 관리자에게 알려 주세요.');
+    }
     if (!(err && /[가-힣]/.test(err.message || ''))) console.error(fn, err && err.stack || err);   // 예상 못 한 오류만 기록
     throw new HttpsError('failed-precondition', (err && err.message) || '처리하지 못했습니다.');
   }

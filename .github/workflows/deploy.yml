@@ -55,6 +55,26 @@ jobs:
             firebasehosting.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com \
             || echo "::warning::일부 API를 켜지 못했습니다. 아래 배포 오류를 확인하세요."
 
+      - name: 로그인 기능 켜기 (이메일/비밀번호)
+        shell: bash
+        run: |
+          TOKEN=$(gcloud auth print-access-token)
+          H=(-H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -H "X-Goog-User-Project: $PROJECT")
+          BASE="https://identitytoolkit.googleapis.com/v2/projects/$PROJECT"
+          CFG=$(curl -s "${H[@]}" "$BASE/config")
+          if echo "$CFG" | grep -q "CONFIGURATION_NOT_FOUND"; then
+            echo "Authentication 을 처음 시작합니다."
+            curl -s -X POST "${H[@]}" "$BASE/identityPlatform:initializeAuth" -d '{}' > /dev/null
+            sleep 5
+          fi
+          R=$(curl -s -X PATCH "${H[@]}" "$BASE/config?updateMask=signIn.email.enabled,signIn.email.passwordRequired" \
+            -d '{"signIn":{"email":{"enabled":true,"passwordRequired":true}}}')
+          if echo "$R" | jq -e '.signIn.email.enabled == true' > /dev/null 2>&1; then
+            echo "이메일/비밀번호 로그인: 켜짐"
+          else
+            echo "::warning title=로그인 설정::자동으로 켜지 못했습니다. Firebase 콘솔 → Authentication → 로그인 방법 → 이메일/비밀번호를 켜 주세요. $(echo "$R" | head -c 300)"
+          fi
+
       - name: 웹 앱 연결값 채우기 (비어 있을 때만)
         shell: bash
         run: |
