@@ -44,6 +44,17 @@ jobs:
         with:
           credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
 
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: 필요한 Google API 켜기 (이미 켜져 있으면 그대로)
+        run: |
+          gcloud services enable --project "$PROJECT" \
+            cloudbilling.googleapis.com cloudfunctions.googleapis.com cloudbuild.googleapis.com \
+            artifactregistry.googleapis.com run.googleapis.com eventarc.googleapis.com pubsub.googleapis.com \
+            firestore.googleapis.com firebaserules.googleapis.com identitytoolkit.googleapis.com \
+            firebasehosting.googleapis.com cloudresourcemanager.googleapis.com iam.googleapis.com \
+            || echo "::warning::일부 API를 켜지 못했습니다. 아래 배포 오류를 확인하세요."
+
       - name: 웹 앱 연결값 채우기 (비어 있을 때만)
         shell: bash
         run: |
