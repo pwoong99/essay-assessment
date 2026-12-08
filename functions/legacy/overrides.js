@@ -710,3 +710,157 @@ async function adminDraftFromPdf(token, files) {
     모델: LAST_MODEL_USED || getGeminiModel_()
   };
 }
+
+/* ============================================================
+ * 교사 대리 제출 — 종이에 쓴 답안을 사진·PDF로 올려 AI가 옮겨 적고, 교사가 확인해 제출
+ *   평가가 공개든 비공개든 우리 반 대상 평가면 제출할 수 있다
+ * ========================================================== */
+
+var PROXY_BLANK = '(답안 없음)';
+
+/** 대리 제출 화면에 필요한 것: 문항, 학생, 이미 낸 답안 */
+function teacherGetProxyForm(token, evalId, number) {
+  var s = myClass_(token);
+  var e = findRow_('평가', '평가ID', evalId);
+  if (!e || !isTargetClass_(e, s.classroom)) throw new Error('우리 반 대상 평가가 아닙니다.');
+  var num = String(number || '').trim();
+  var st = readAll_('학생').filter(function (r) { return String(r['학급']) === String(s.classroom) && numEq_(r['번호'], num); })[0];
+  if (!st) throw new Error(num + '번 학생을 찾을 수 없습니다.');
+  var mine = readAll_('답안').filter(function (a) {
+    return a['평가ID'] === evalId && String(a['학급']) === String(s.classroom) && numEq_(a['번호'], num);
+  });
+  var byItem = {};
+  mine.forEach(function (a) { byItem[a['문항ID']] = a; });
+  return {
+    평가: { 평가ID: evalId, 평가명: e['평가명'], 공개여부: e['공개여부'] },
+    학생: { 번호: st['번호'], 이름: st['이름'] },
+    제출됨: mine.length > 0,
+    확정문항수: mine.filter(function (a) { return a['상태'] === ST_CONFIRMED; }).length,
+    문항: itemsOfEvaluation_(evalId).map(function (q) {
+      var a = byItem[q['문항ID']];
+      return { 문항ID: q['문항ID'], 순서: q['순서'], 문항: q['문항'], 배점: q['배점'],
+               글자수제한: itemLimit_(q), 답안: a ? String(a['답안'] || '') : '' };
+    })
+  };
+}
+
+function proxyReadSchema_() {
+  return {
+    type: 'OBJECT',
+    properties: {
+      문항들: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            문항번호: { type: 'INTEGER' },
+            답안: { type: 'STRING', description: '학생이 쓴 그대로. 없으면 빈 문자열' },
+            읽기어려움: { type: 'BOOLEAN', description: '글씨를 확실히 읽지 못한 곳이 있으면 true' }
+          },
+          required: ['문항번호', '답안']
+        }
+      },
+      적힌이름: { type: 'STRING', description: '답안지에 적힌 학생 이름(없으면 빈 문자열)' },
+      적힌번호: { type: 'STRING', description: '답안지에 적힌 번호(없으면 빈 문자열)' },
+      확인할점: { type: 'ARRAY', items: { type: 'STRING' } }
+    },
+    required: ['문항들', '확인할점']
+  };
+}
+
+/** 사진·PDF 속 손글씨 답안을 문항별 글로 옮긴다 (저장하지 않음) */
+async function teacherReadAnswerFiles(token, evalId, number, files) {
+  var form = teacherGetProxyForm(token, evalId, number);
+  var list = (files || []).filter(function (f) { return f && f.data; });
+  if (!list.length) throw new Error('답안지 사진이나 PDF를 골라 주세요.');
+  if (list.length > 8) throw new Error('파일은 한 번에 8개까지 넣을 수 있습니다.');
+  var total = 0;
+  list.forEach(function (f) {
+    var m = String(f.mime || '');
+    if (!/^image\/(jpeg|png|webp|heic|heif)$/.test(m) && m !== 'application/pdf') {
+      throw new Error('사진(JPG·PNG)이나 PDF만 넣을 수 있습니다: ' + (f.name || ''));
+    }
+    total += String(f.data).length;
+  });
+  if (total > 9 * 1024 * 1024) throw new Error('파일이 너무 큽니다. 모두 합쳐 6MB 이하로 줄여 주세요.');
+
+  var qs = form.문항.map(function (q) { return q.순서 + '번: ' + String(q.문항 || '').replace(/\s+/g, ' ').slice(0, 300); }).join('\n');
+  var prompt = [
+    '첨부한 사진·PDF는 초등학생이 종이에 손으로 쓴 서·논술형 답안지입니다.',
+    '아래 문항 번호별로 학생이 쓴 답을 글자 그대로 옮겨 적으세요.',
+    '',
+    '[문항]',
+    qs,
+    '',
+    '[규칙]',
+    '- 맞춤법·띄어쓰기·문장을 고치지 말고 학생이 쓴 그대로 옮깁니다. 지운 글씨(줄 긋거나 지운 것)는 옮기지 않습니다.',
+    '- 문단을 나눈 곳만 줄을 바꿉니다. 칸이 좁아서 줄이 바뀐 곳은 이어 씁니다.',
+    '- 읽을 수 없는 글자는 [?]로 적고 읽기어려움을 true로 합니다.',
+    '- 인쇄된 문항 글자는 옮기지 않습니다. 답이 비어 있으면 빈 문자열로 둡니다.',
+    '- 어느 문항의 답인지 헷갈리거나, 위 문항에 없는 답이 있으면 확인할점에 적습니다.',
+    '- 답안지에 적힌 이름과 번호가 보이면 적힌이름, 적힌번호에 넣습니다.',
+    '지정된 JSON 형식으로만 답하세요.'
+  ].join('\n');
+
+  var parts = list.map(function (f) { return { inline_data: { mime_type: f.mime, data: f.data } }; });
+  parts.push({ text: prompt });
+
+  var out;
+  try {
+    out = await callGemini_(null, { retries: 1, schema: proxyReadSchema_(), parts: parts });
+  } catch (err) {
+    throw new Error('답안지를 읽지 못했습니다.\n' + err.message);
+  }
+
+  var notes = Array.isArray(out['확인할점']) ? out['확인할점'].slice() : [];
+  var byNo = {};
+  (out['문항들'] || []).forEach(function (r) { byNo[Number(r['문항번호'])] = r; });
+  var answers = {};
+  form.문항.forEach(function (q) {
+    var r = byNo[Number(q.순서)];
+    var t = r ? String(r['답안'] || '').trim() : '';
+    answers[q.문항ID] = t;
+    if (!t) notes.push(q.순서 + '번 답을 찾지 못했습니다. 비어 있으면 그대로 두세요.');
+    else if (r['읽기어려움'] || /\[\?\]/.test(t)) notes.push(q.순서 + '번에 읽기 어려운 글씨가 있습니다. [?] 부분을 답안지와 비교해 고쳐 주세요.');
+    if (t.length > q.글자수제한) notes.push(q.순서 + '번은 ' + t.length + '자로 글자 수 제한(' + q.글자수제한 + '자)보다 깁니다.');
+  });
+  var nm = String(out['적힌이름'] || '').replace(/\s+/g, '');
+  if (nm && nm !== String(form.학생.이름).replace(/\s+/g, '')) {
+    notes.unshift('답안지에 적힌 이름은 "' + out['적힌이름'] + '"입니다. ' + form.학생.번호 + '번 ' + form.학생.이름 + ' 학생의 답안지가 맞는지 확인하세요.');
+  }
+  var no = String(out['적힌번호'] || '').replace(/[^0-9]/g, '');
+  if (no && Number(no) !== Number(form.학생.번호)) {
+    notes.unshift('답안지에 적힌 번호는 ' + no + '번입니다. ' + form.학생.번호 + '번 학생의 답안지가 맞는지 확인하세요.');
+  }
+  return { 답안: answers, 확인할점: notes, 모델: LAST_MODEL_USED || getGeminiModel_() };
+}
+
+/** 교사가 확인한 답안을 그 학생 이름으로 제출. replace 이면 이미 낸 답안(확정 점수 포함)을 지우고 새로 낸다 */
+function teacherSubmitForStudent(token, evalId, number, answerMap, replace) {
+  var form = teacherGetProxyForm(token, evalId, number);
+  var s = getSession_(token);
+  if (!form.문항.length) throw new Error('문항이 등록되지 않은 평가입니다.');
+  var map = answerMap || {};
+  var filled = 0;
+  form.문항.forEach(function (q) {
+    var t = String(map[q.문항ID] || '').trim();
+    if (t) filled++;
+    if (t.length > 5000) throw new Error(q.순서 + '번 답안이 너무 깁니다.');
+  });
+  if (!filled) throw new Error('옮겨 적은 답안이 하나도 없습니다.');
+  if (form.제출됨 && !replace) throw new Error('이미 제출한 답안이 있습니다. 바꾸려면 [다시 제출]을 선택하세요.');
+
+  if (form.제출됨) resetAnswers_(evalId, s.classroom, form.학생.번호);
+  var now = new Date();
+  form.문항.forEach(function (q) {
+    var t = String(map[q.문항ID] || '').trim();
+    appendRow_('답안', {
+      '답안ID': newId_('A'), '평가ID': evalId, '문항ID': q.문항ID,
+      '학급': s.classroom, '번호': form.학생.번호, '이름': form.학생.이름,
+      '답안': t || PROXY_BLANK, '제출시각': now, '상태': ST_SUBMITTED,
+      'AI평가내용': '', 'AI요소별점수': '', 'AI예상점수': '', '확정점수': '', '확정시각': '', '확정교사': '', 'AI모델': ''
+    });
+  });
+  deleteDraft_(evalId, s.classroom, form.학생.번호);
+  return { ok: true, 문항수: form.문항.length, 빈문항: form.문항.length - filled, 다시제출: form.제출됨 };
+}

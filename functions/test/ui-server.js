@@ -5,7 +5,12 @@ const fake = require('./fake-admin');
 const origLoad = Module._load;
 Module._load = function (req, ...rest) { return req === 'firebase-admin' ? fake.fakeAdmin : origLoad.call(this, req, ...rest); };
 global.fetch = async (url, opt) => {
-  const prompt = JSON.parse(opt.body).contents[0].parts[0].text;
+  const parts = JSON.parse(opt.body).contents[0].parts;
+  if (parts[0].inline_data) {
+    const r = { 문항들: [{ 문항번호: 1, 답안: '일회용품 사용을 줄[?]자. 왜냐하면 쓰레기가 많아지기 때문이다.', 읽기어려움: true }], 적힌이름: '김하늘', 적힌번호: '1', 확인할점: [] };
+    return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
+  }
+  const prompt = parts[0].text;
   const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
   const out = { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 3, 근거: '"줄이자"라고 써서 조건을 채웠습니다.' }], 총평: '잘했어요' }] })) };
   return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) };

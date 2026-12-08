@@ -175,7 +175,7 @@ function scopeFor(fn, me) {
   if (/^teacher/.test(fn)) {
     s.answers = [['학급', me.classroom]];
     s.students = [['학급', me.classroom]];
-    s.drafts = 'none';
+    s.drafts = fn === 'teacherSubmitForStudent' ? [['학급', me.classroom]] : 'none';
     return s;
   }
   // 관리자 화면

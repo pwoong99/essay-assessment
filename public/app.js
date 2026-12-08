@@ -60,7 +60,7 @@ var READ_ONLY_FNS = {
   bootstrap: 1, getLoginOptions: 1, restoreSession: 1, healthCheck: 1,
   studentGetEvaluations: 1, studentGetEvaluation: 1,
   teacherGetStudents: 1, adminGetStudents: 1, teacherGetEvaluations: 1, teacherGetSubmissions: 1,
-  teacherGetStudentAnswers: 1, teacherDashboard: 1,
+  teacherGetStudentAnswers: 1, teacherDashboard: 1, teacherGetProxyForm: 1, teacherReadAnswerFiles: 1,
   adminGetTeachers: 1, adminGetSubjects: 1, adminGetEvaluations: 1,
   adminGetEvaluation: 1, adminGetSettings: 1, adminDiagnostics: 1, adminListModels: 1,
   adminGetAnswerOverview: 1, adminGetAiReview: 1
@@ -963,8 +963,9 @@ function tvPaintSubmissions(d) {
       '<td class="muted small nowrap">' + esc(fmtDate(r.제출시각)) + '</td>' +
       '<td class="nowrap">' + (r.제출
         ? '<button class="sm" data-stu="' + esc(r.번호) + '">답안 보기</button>' +
+          '<button class="ghost sm" data-proxy="' + esc(r.번호) + '" title="종이 답안지 사진·PDF로 다시 제출">다시 제출</button>' +
           '<button class="ghost sm" data-rsa="' + esc(r.번호) + '" data-m="' + esc(r.이름) + '" data-k="' + r.확정문항수 + '">초기화</button>'
-        : '') + '</td>' +
+        : '<button class="ghost sm" data-proxy="' + esc(r.번호) + '" title="종이 답안지 사진·PDF로 대신 제출">사진·PDF로 제출</button>') + '</td>' +
     '</tr>';
   });
 
@@ -1024,6 +1025,161 @@ function tvPaintSubmissions(d) {
   });
   Array.prototype.forEach.call(document.querySelectorAll('[data-stu]'), function (el) {
     el.addEventListener('click', function () { tvAnswer(evalId, el.getAttribute('data-stu')); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-proxy]'), function (el) {
+    el.addEventListener('click', function () { tvProxy(evalId, el.getAttribute('data-proxy')); });
+  });
+}
+
+/* ----------------------------------------------------------
+ * 대신 제출 — 종이 답안지 사진·PDF를 AI가 옮겨 적고, 교사가 확인해 제출
+ * 평가가 비공개여도 제출할 수 있다
+ * -------------------------------------------------------- */
+function tvProxy(evalId, number) {
+  busy(true);
+  call('teacherGetProxyForm', S.token, evalId, number)
+    .then(function (f) { busy(false); tvPaintProxy(f); })
+    .catch(function (e) { busy(false); toast(errMsg(e), true); });
+}
+
+function tvPaintProxy(f) {
+  var evalId = f.평가.평가ID;
+  var html =
+    '<div class="card">' +
+      '<div class="card-head">' +
+        '<button class="ghost sm" id="pxBack">← 제출 현황</button>' +
+        '<div class="spacer"></div>' +
+        '<span class="badge">' + esc(f.평가.공개여부 || '비공개') + '</span>' +
+      '</div>' +
+      '<h2>' + esc(f.학생.번호) + '번 ' + esc(f.학생.이름) + ' — 답안 ' + (f.제출됨 ? '다시 제출' : '대신 제출') + '</h2>' +
+      '<p class="card-sub mt">' + esc(f.평가.평가명) + '</p>' +
+      (f.제출됨
+        ? '<div class="notice bad mt">이미 제출한 답안이 있습니다. 다시 제출하면 기존 답안과 채점 결과' +
+          (f.확정문항수 ? '(확정 점수 ' + f.확정문항수 + '문항 포함)' : '') + '가 지워지고 새 답안으로 바뀝니다.</div>'
+        : '') +
+      '<div class="panel mt"><header>1. 답안지 사진·PDF 올리기</header><div class="body">' +
+        '<input type="file" id="pxFiles" accept="image/*,application/pdf,.pdf" multiple>' +
+        '<div class="hint">한 학생의 답안지만 올리세요. 여러 장이면 함께 고르면 됩니다(최대 8개). ' +
+          '사진은 밝은 곳에서 답안지가 꽉 차게 찍으면 잘 읽힙니다.</div>' +
+        '<div class="mt" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap"><button class="primary sm" id="pxRead">AI로 옮겨 적기</button>' +
+          '<span class="small muted">파일 없이 아래 칸에 직접 입력해도 됩니다.</span></div>' +
+      '</div></div>' +
+      '<div id="pxNotes"></div>' +
+    '</div>' +
+    '<div class="card"><h2>2. 옮겨 적은 답안 확인</h2>' +
+      '<p class="card-sub mt">답안지와 비교해 틀린 글자를 고치세요. 맞춤법은 학생이 쓴 그대로 둡니다. 빈 문항은 "' + '(답안 없음)' + '"으로 제출됩니다.</p>';
+  f.문항.forEach(function (q) {
+    html += '<div class="field mt">' +
+      '<label>' + esc(q.순서) + '번 <span class="muted small">(' + esc(q.배점) + '점)</span></label>' +
+      '<div class="small muted" style="margin-bottom:6px;white-space:pre-wrap">' + esc(q.문항) + '</div>' +
+      '<textarea class="answer-box" id="px-' + esc(q.문항ID) + '" data-q="' + esc(q.문항ID) + '" data-lim="' + esc(q.글자수제한) + '" style="min-height:120px">' +
+        esc(q.답안) + '</textarea>' +
+      '<div class="hint" id="pxc-' + esc(q.문항ID) + '"></div>' +
+    '</div>';
+  });
+  html += '<div class="mt" style="display:flex;gap:10px;justify-content:flex-end">' +
+      '<button class="ghost" id="pxCancel">취소</button>' +
+      '<button class="primary" id="pxSubmit">' + (f.제출됨 ? '다시 제출' : '제출') + '</button>' +
+    '</div></div>';
+  tvBody(html);
+  window.scrollTo(0, 0);
+
+  var boxes = Array.prototype.slice.call(document.querySelectorAll('textarea[id^="px-"]'));
+  var count = function (b) {
+    var lim = Number(b.getAttribute('data-lim')) || 0;
+    var n = b.value.trim().length;
+    var c = $('pxc-' + b.getAttribute('data-q'));
+    if (c) c.innerHTML = n + (lim ? ' / ' + lim + '자' : '자') + (lim && n > lim ? ' <span style="color:#9b2c2c">· 제한보다 깁니다(그대로 제출할 수 있음)</span>' : '');
+  };
+  boxes.forEach(function (b) { count(b); b.addEventListener('input', function () { count(b); }); });
+
+  var back = function () { tvSubmissions(evalId); };
+  on('pxBack', 'click', back);
+  on('pxCancel', 'click', back);
+
+  on('pxRead', 'click', function () {
+    var fs = Array.prototype.slice.call(($('pxFiles') && $('pxFiles').files) || []);
+    if (!fs.length) { toast('답안지 사진이나 PDF를 골라 주세요.', true); return; }
+    if (fs.length > 8) { toast('파일은 8개까지 넣을 수 있습니다.', true); return; }
+    busy(true);
+    toast('AI가 답안지를 읽는 중입니다…');
+    Promise.all(fs.map(readAnswerFile))
+      .then(function (files) {
+        var size = files.reduce(function (t, x) { return t + x.data.length; }, 0);
+        if (size > 8.7 * 1024 * 1024) throw new Error('파일이 너무 큽니다. 모두 합쳐 6MB 이하로 줄여 주세요.');
+        return call('teacherReadAnswerFiles', S.token, evalId, f.학생.번호, files);
+      })
+      .then(function (r) {
+        busy(false);
+        boxes.forEach(function (b) {
+          var t = r.답안[b.getAttribute('data-q')];
+          if (t != null && t !== '') b.value = t;
+          count(b);
+        });
+        var notes = r.확인할점 || [];
+        $('pxNotes').innerHTML = notes.length
+          ? '<div class="notice warn mt"><b>확인할 점</b><ul style="margin:6px 0 0 18px">' +
+              notes.map(function (n) { return '<li>' + esc(n) + '</li>'; }).join('') + '</ul></div>'
+          : '<div class="notice info mt">옮겨 적었습니다. 답안지와 한 번 비교해 보고 제출하세요.</div>';
+        toast('옮겨 적었습니다. 확인 후 제출하세요.');
+      })
+      .catch(function (e) { busy(false); toast(errMsg(e), true); });
+  });
+
+  var submit = function () {
+    var map = {}, filled = 0;
+    boxes.forEach(function (b) { var t = b.value.trim(); map[b.getAttribute('data-q')] = t; if (t) filled++; });
+    if (!filled) { toast('답안을 옮겨 적거나 입력해 주세요.', true); return; }
+    busy(true);
+    call('teacherSubmitForStudent', S.token, evalId, f.학생.번호, map, !!f.제출됨)
+      .then(function (r) {
+        busy(false); closeModal();
+        toast(f.학생.번호 + '번 ' + f.학생.이름 + ' 답안을 제출했습니다.' + (r.빈문항 ? ' (빈 문항 ' + r.빈문항 + '개)' : ''));
+        back();
+      })
+      .catch(function (e) { busy(false); toast(errMsg(e), true); });
+  };
+  on('pxSubmit', 'click', function () {
+    var empty = boxes.filter(function (b) { return !b.value.trim(); }).length;
+    if (!f.제출됨 && !empty) { submit(); return; }
+    modal(f.제출됨 ? '다시 제출할까요?' : '빈 문항이 있습니다',
+      (f.제출됨 ? '<p class="small">기존 답안과 채점 결과' + (f.확정문항수 ? '(확정 점수 포함)' : '') + '가 지워지고 새 답안으로 바뀝니다. 되돌릴 수 없습니다.</p>' : '') +
+      (empty ? '<p class="small mt">빈 문항 ' + empty + '개는 "(답안 없음)"으로 제출됩니다.</p>' : ''),
+      [{ label: '취소', onClick: closeModal }, { label: '제출', kind: f.제출됨 ? 'danger' : 'primary', onClick: submit }]);
+  });
+}
+
+/** 답안지 파일 → base64. 사진은 긴 변 2000px JPEG로 줄여 보낸다 */
+function readAnswerFile(file) {
+  var isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+  if (isPdf) return readPdfBase64(file);
+  return new Promise(function (resolve, reject) {
+    var raw = function () {
+      var r = new FileReader();
+      r.onload = function () {
+        var s = String(r.result || '');
+        resolve({ name: file.name, mime: file.type || 'image/jpeg', data: s.slice(s.indexOf(',') + 1) });
+      };
+      r.onerror = function () { reject(new Error('파일을 읽지 못했습니다: ' + file.name)); };
+      r.readAsDataURL(file);
+    };
+    var url = URL.createObjectURL(file);
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+        var c = document.createElement('canvas');
+        c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+        var g = c.getContext('2d');
+        g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+        g.drawImage(img, 0, 0, c.width, c.height);
+        var s = c.toDataURL('image/jpeg', 0.85);
+        URL.revokeObjectURL(url);
+        resolve({ name: file.name, mime: 'image/jpeg', data: s.slice(s.indexOf(',') + 1) });
+      } catch (e) { URL.revokeObjectURL(url); raw(); }
+    };
+    img.onerror = function () { URL.revokeObjectURL(url); raw(); };
+    img.src = url;
   });
 }
 

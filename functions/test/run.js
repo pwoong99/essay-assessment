@@ -14,6 +14,10 @@ global.fetch = async (url, opt) => {
   GEMINI_CALLS.push({ url, body: opt.body });
   if (/models\?/.test(url)) return { status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] }] }) };
   const parts = JSON.parse(opt.body).contents[0].parts;
+  if (parts[0].inline_data && /손으로 쓴/.test(parts[parts.length - 1].text)) {
+    const r = { 문항들: [{ 문항번호: 1, 답안: '일회용품을 줄[?]자', 읽기어려움: true }], 적힌이름: '홍길동', 적힌번호: '2', 확인할점: [] };
+    return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
+  }
   if (parts[0].inline_data) {
     const d = { 평가명: '3단원 주장', 지문: '', AI지문요약: '', 문항: [
       { 유형: '서술형', 배점: 5, 문항: '주장을 쓰시오', 예시답안: '줄이자', 근거범위: '지문만', 루브릭: [
@@ -151,6 +155,24 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   ok((await callAs(su, '6-3', 'teacherGetStudents')).length === 3, '최고관리자 학생 목록');
   await throws(callAs(su, '6-99', 'teacherGetSubmissions', evId), /학급을 올바르게/, '없는 학급 막음');
   await throws(callAs(t1, '6-3', 'teacherGetSubmissions', evId), /관리자 권한/, '담임은 다른 반 못 봄');
+
+  // 교사 대리 제출 (사진·PDF) — 비공개 평가에도
+  await call(su, 'adminToggleEvaluation', evId, false);
+  const pf = await call(t, 'teacherGetProxyForm', evId, '4');
+  ok(pf.제출됨 === false && pf.문항.length === 1 && pf.평가.공개여부 === '비공개', '대리 제출 화면');
+  const rd = await call(t, 'teacherReadAnswerFiles', evId, '4', [{ name: 'a.jpg', mime: 'image/jpeg', data: '/9j/' }]);
+  ok(rd.답안[qid] === '일회용품을 줄[?]자' && rd.확인할점.some(n => /홍길동/.test(n)) && rd.확인할점.some(n => /\[\?\]/.test(n)), '답안지 옮겨 적기 ' + JSON.stringify(rd.확인할점));
+  await throws(call(t, 'teacherReadAnswerFiles', evId, '4', [{ name: 'a.txt', mime: 'text/plain', data: 'x' }]), /사진/, '사진·PDF만');
+  const ps = await call(t, 'teacherSubmitForStudent', evId, '4', { [qid]: '일회용품을 줄이자' });
+  ok(ps.ok && !ps.다시제출, '대리 제출');
+  sub = await call(t, 'teacherGetSubmissions', evId);
+  ok(sub.rows.find(r => String(r.번호) === '4').제출, '대리 제출 반영');
+  await throws(call(t, 'teacherSubmitForStudent', evId, '4', { [qid]: '다시' }), /이미 제출/, '중복 제출 막음');
+  ok((await call(t, 'teacherSubmitForStudent', evId, '4', { [qid]: '다시' }, true)).다시제출, '다시 제출');
+  ok((await call(t, 'teacherGetStudentAnswers', evId, '4')).문항[0].답안 === '다시', '다시 제출 내용');
+  await throws(call(t1, 'teacherSubmitForStudent', evId, '4', { [qid]: 'x' }), /우리 반 대상/, '다른 반 대리 제출 막음');
+  await throws(call(s1, 'teacherSubmitForStudent', evId, '4', { [qid]: 'x' }), /권한/, '학생은 대리 제출 불가');
+  await call(su, 'adminToggleEvaluation', evId, true);
 
   // 초기화·삭제
   ok((await call(t, 'teacherResetAnswers', evId, '3')).students === 1, '교사 답안 초기화');
