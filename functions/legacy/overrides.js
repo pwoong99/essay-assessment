@@ -353,7 +353,10 @@ async function evaluateGroup_(evalId, students, opts) {
 
   var group = [];
   students.forEach(function (st) {
-    var rows = st.rows.filter(function (a) { return a['상태'] !== ST_CONFIRMED && itemById[a['문항ID']]; });
+    var rows = st.rows.filter(function (a) {
+      var q = itemById[a['문항ID']];
+      return a['상태'] !== ST_CONFIRMED && q && q['교사채점'] !== '예';   // 교사 직접 채점 문항은 AI에 보내지 않는다
+    });
     if (rows.length) group.push({ classroom: st.classroom, number: st.number, rows: rows });
   });
   group = group.slice(0, STUDENT_LABELS.length);
@@ -550,6 +553,7 @@ async function teacherReevaluateItem(token, answerId) {
   var a = findRow_('답안', '답안ID', answerId);
   if (!a || String(a['학급']) !== String(s.classroom)) throw new Error('우리 반 답안이 아닙니다.');
   if (a['상태'] === ST_CONFIRMED) throw new Error('확정한 문항입니다. 확정을 취소한 뒤 재평가하세요.');
+  if (a['상태'] === ST_TEACHER) throw new Error('선생님이 직접 채점하는 문항입니다. 점수를 넣고 확정하세요.');
   var r = await evaluateAnswerById_(answerId, { retries: 2 });
   if (!r.ok) throw new Error('AI 평가에 실패했습니다: ' + r.message);
   return { ok: true };
@@ -582,21 +586,25 @@ function draftSchema_() {
     type: 'OBJECT',
     properties: {
       평가명: { type: 'STRING' },
+      교과명: { type: 'STRING', description: '국어, 수학, 과학처럼 교과 이름. 모르면 빈 문자열' },
       지문제목: { type: 'STRING' },
-      지문: { type: 'STRING', description: '학생에게 보여 줄 공통 지문 원문. 없으면 빈 문자열' },
-      AI지문요약: { type: 'STRING', description: '지문이 길 때 채점에 필요한 사실만 한 줄에 하나씩. 짧거나 없으면 빈 문자열' },
+      지문: { type: 'STRING', description: '모든 문제가 함께 쓰는 공통 지문 원문. 없으면 빈 문자열' },
+      AI지문요약: { type: 'STRING', description: '공통 지문이 길 때 채점에 필요한 사실만 한 줄에 하나씩. 짧거나 없으면 빈 문자열' },
       문항: {
         type: 'ARRAY',
         items: {
           type: 'OBJECT',
           properties: {
+            문제: { type: 'STRING', description: '시험지의 큰 문제 번호(예: "1"). 같은 문제의 소문항은 같은 값' },
             유형: { type: 'STRING', description: '서술형 또는 논술형' },
             배점: { type: 'NUMBER' },
-            문항지문: { type: 'STRING', description: '이 문항에만 딸린 자료. 없으면 빈 문자열' },
-            문항: { type: 'STRING' },
+            문항지문: { type: 'STRING', description: '이 문제의 자료·상황 글과, 채점에 필요한 그림·표의 내용을 글로 설명한 것' },
+            문항: { type: 'STRING', description: '소문항 물음과 조건, 답 칸의 이름까지' },
             예시답안: { type: 'STRING' },
             글자수제한: { type: 'NUMBER' },
             인정표현: { type: 'STRING', description: '예시 답안과 말은 달라도 인정할 표현. 없으면 빈 문자열' },
+            채점유의사항: { type: 'STRING', description: '평가 시 유의 사항 중 이 소문항에 해당하는 것. 없으면 빈 문자열' },
+            교사채점: { type: 'BOOLEAN', description: '그림 그리기·표시하기처럼 글로 답할 수 없어 AI가 채점할 수 없으면 true' },
             근거범위: { type: 'STRING', description: '지문만 / 지문밖허용 / 빈 문자열' },
             루브릭: {
               type: 'ARRAY',
@@ -606,13 +614,26 @@ function draftSchema_() {
                   평가요소: { type: 'STRING' },
                   수준: { type: 'STRING' },
                   기준내용: { type: 'STRING' },
-                  점수: { type: 'NUMBER' }
+                  점수: { type: 'NUMBER' },
+                  수준예시: { type: 'STRING', description: '이 수준에 해당하는 답의 예(배점별 예시, 예상 오답). 없으면 빈 문자열' }
                 },
                 required: ['평가요소', '수준', '기준내용', '점수']
               }
             }
           },
           required: ['유형', '배점', '문항', '예시답안', '루브릭']
+        }
+      },
+      피드백: {
+        type: 'ARRAY',
+        description: '문제별 상·중·하 피드백 문구. PDF에 없으면 빈 배열',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            문제: { type: 'STRING' },
+            상: { type: 'STRING' }, 중: { type: 'STRING' }, 하: { type: 'STRING' }
+          },
+          required: ['문제']
         }
       },
       확인할점: { type: 'ARRAY', items: { type: 'STRING' }, description: 'PDF에 없어서 짐작으로 채웠거나 선생님이 꼭 확인해야 할 부분' }
@@ -624,20 +645,39 @@ function draftSchema_() {
 function draftPrompt_() {
   return [
     '당신은 초등학교 서·논술형 평가 출제를 돕는 도우미입니다.',
-    '첨부한 PDF(시험지, 답안지·채점 기준표)를 읽고, 평가 등록 화면에 채울 초안을 만드세요.',
+    '첨부한 PDF(시험지, 채점 기준표·루브릭)를 읽고, 평가 등록 화면에 채울 초안을 만드세요.',
+    'PDF 하나에 여러 문제(여러 단원)가 들어 있을 수 있습니다. 모두 한 평가로 묶어 넣습니다.',
     '',
-    '[규칙]',
-    '- PDF에 있는 문항, 지문, 예시 답안, 채점 기준은 고치지 말고 그대로 옮깁니다. 줄바꿈도 살립니다.',
-    '- 문항 번호 순서대로 문항 배열에 넣습니다. 객관식·단답형처럼 서술형이 아닌 문항은 넣지 말고 확인할점에 적습니다.',
-    '- 루브릭은 평가요소마다 수준(상·중·하 등)을 2~3개 두고, 각 수준에 기준 문장과 점수를 넣습니다.',
-    '- 평가요소별 최고점의 합은 그 문항의 배점과 같아야 합니다. 맞지 않으면 PDF대로 두고 확인할점에 적습니다.',
-    '- 가장 낮은 수준(0점이나 최저점)이 PDF에 없으면 "답이 없거나 문항과 관계없다" 같은 기준을 추가하고 확인할점에 적습니다.',
-    '- 기준 문장에 "적절히", "충분히", "잘"처럼 사람마다 다르게 읽히는 말이 있으면 그대로 옮기되, 확인할 수 있는 표현으로 바꿀 만한 곳을 확인할점에 적습니다.',
-    '- PDF에 예시 답안이나 채점 기준이 없는 문항은 문항 내용을 보고 초안을 만들되, 반드시 "○번 예시 답안(또는 루브릭)은 PDF에 없어 새로 만든 초안" 이라고 확인할점에 적습니다.',
+    '[문항 나누기]',
+    '- 시험지의 소문항((1), (2) …) 하나를 문항 하나로 넣습니다. 소문항이 없는 문제는 문제 하나가 문항 하나입니다.',
+    '- 문제 칸에는 큰 문제 번호만 넣습니다. 같은 문제의 소문항은 같은 값입니다(예: 문제 1의 (1)과 (2) → 둘 다 "1").',
+    '- 문제의 상황 글·자료·조건은 그 문제의 첫 소문항 문항지문에 넣습니다. 그림·표·도형이 채점에 필요하면 "[그림] …"처럼 채점에 필요한 내용(값, 기호, 연결 상태 등)을 글로 설명해 넣습니다.',
+    '- 문항에는 소문항 물음과 <조건>, 답 칸의 이름(예: "판단에 대한 이유:", "풀이과정:", "(답: 원)", 표의 칸 이름)을 그대로 옮깁니다. 배점 표시([3점])는 빼도 됩니다.',
+    '- 분수는 3/4처럼, 대분수는 1과 3/4처럼 씁니다. 수식 기호(×, ÷, =)와 단위(cm, ㎠)는 살립니다.',
+    '',
+    '[채점 기준 옮기기]',
+    '- 채점 기준표의 과제·채점 기준 번호가 시험지 소문항 번호와 다를 수 있습니다. 배점과 내용으로 어느 소문항의 기준인지 맞추고, 번호가 어긋난 곳은 확인할점에 적습니다.',
+    '- 한 소문항에 채점 기준(과제, ①②, (나)(라) 등)이 여럿이면 각각을 평가요소로 넣습니다. 평가요소 이름은 짧게("판단", "이유", "① 계절", "②-(나) 까닭").',
+    '- 평가요소마다 PDF의 수준(상·중·하 또는 2점·1점·0점)을 그대로 수준으로 넣고, 기준 문장과 점수를 그대로 옮깁니다. 중·하만 있는 요소도 그대로 둡니다.',
+    '- 평가요소별 최고점의 합은 그 소문항의 배점과 같아야 합니다. 맞지 않으면 PDF대로 두고 확인할점에 적습니다.',
+    '- 가장 낮은 수준(0점)이 PDF에 없으면 "무응답 또는 관련 없는 내용" 기준을 추가하고 확인할점에 적습니다.',
+    '- "평가 시 유의 사항"은 해당 소문항의 채점유의사항에 넣습니다(예: "통분해서 계산해도 정답", "식만 있어도 바르면 정답", "의미가 같은 표현 인정", "①과 ②를 따로 채점해 합산"). 여러 소문항에 해당하면 각각에 넣습니다.',
+    '- 예시 답안은 소문항별로 나눠 넣습니다. "배점별 예시"는 해당 점수 수준의 수준예시에 넣습니다.',
+    '- "예상 오답"은 몇 점으로 처리한다고 적힌 수준의 수준예시에 "오답 예: …"로 넣습니다(여러 개면 / 로 구분). 점수가 안 적혀 있으면 0점 수준에 넣습니다.',
+    '- 기준 문장끼리 겹치거나 서로 어긋나 AI가 헷갈릴 만한 곳은 그대로 옮기되 확인할점에 적습니다.',
+    '- 그림을 그리거나 그림에 표시해야 하는 등 글로 답할 수 없는 소문항은 교사채점을 true로 하고, 예시답안에는 정답 모양을 글로 설명합니다.',
+    '',
+    '[피드백]',
+    '- 문제별 "피드백" 상·중·하 문구가 있으면 피드백 배열에 문제 번호와 함께 그대로 옮깁니다. 없으면 빈 배열입니다.',
+    '',
+    '[그 밖에]',
+    '- PDF에 있는 문항, 지문, 예시 답안, 채점 기준, 피드백은 고치지 말고 그대로 옮깁니다. 줄바꿈도 살립니다.',
+    '- 객관식처럼 서술형이 아닌 문항은 넣지 말고 확인할점에 적습니다.',
+    '- PDF에 예시 답안이나 채점 기준이 없는 문항은 초안을 만들되, "○번 예시 답안(또는 루브릭)은 PDF에 없어 새로 만든 초안"이라고 확인할점에 적습니다.',
     '- 배점이 PDF에 없으면 루브릭 최고점의 합으로 정하고 확인할점에 적습니다.',
     '- 글자수제한은 PDF에 있으면 그대로, 없으면 서술형 300, 논술형 600으로 둡니다.',
-    '- 근거범위: 지문에서 근거를 찾게 하는 문항은 "지문만", 자기 생각·경험을 근거로 쓰게 하는 문항은 "지문밖허용", 판단이 어려우면 빈 문자열.',
-    '- 평가명은 PDF의 제목이나 단원명을 쓰고, 없으면 내용으로 짧게 짓습니다.',
+    '- 근거범위: 지문에서 근거를 찾게 하는 문항은 "지문만", 자기 생각·경험을 근거로 쓰게 하는 문항은 "지문밖허용", 수학·과학처럼 판단이 필요 없으면 빈 문자열.',
+    '- 평가명은 PDF의 제목(예: "2학기 학기말평가 수학")을 쓰고, 교과명도 넣습니다.',
     '- 학생 이름 같은 개인정보가 PDF에 있어도 옮기지 않습니다.',
     '지정된 JSON 형식으로만 답하세요.'
   ].join('\n');
@@ -670,7 +710,8 @@ async function adminDraftFromPdf(token, files) {
   var items = (draft['문항'] || []).map(function (q, i) {
     var rubric = (q['루브릭'] || []).map(function (r) {
       return { 평가요소: String(r['평가요소'] || '').trim(), 수준: String(r['수준'] || '').trim(),
-               기준내용: String(r['기준내용'] || '').trim(), 점수: Number(r['점수']) || 0, 수준예시: '' };
+               기준내용: String(r['기준내용'] || '').trim(), 점수: Number(r['점수']) || 0,
+               수준예시: String(r['수준예시'] || '').trim() };
     }).filter(function (r) { return r.평가요소 && r.수준; });
     var max = 0;
     rubricByElementMax_(rubric).forEach(function (v) { max += v; });
@@ -680,7 +721,10 @@ async function adminDraftFromPdf(token, files) {
     }
     var ev = String(q['근거범위'] || '').trim();
     var type = String(q['유형'] || '') === '논술형' ? '논술형' : '서술형';
+    var teacher = q['교사채점'] === true;
+    if (teacher) notes.push((i + 1) + '번 문항은 글로 답할 수 없어 "교사 직접 채점"으로 두었습니다. AI가 채점하지 않습니다.');
     return {
+      문제: String(q['문제'] || '').trim().substring(0, 20),
       유형: type,
       배점: pts,
       문항지문: String(q['문항지문'] || ''),
@@ -688,6 +732,8 @@ async function adminDraftFromPdf(token, files) {
       예시답안: String(q['예시답안'] || ''),
       글자수제한: Number(q['글자수제한']) || (type === '논술형' ? 600 : 300),
       인정표현: String(q['인정표현'] || ''),
+      채점유의사항: String(q['채점유의사항'] || ''),
+      교사채점: teacher ? '예' : '아니오',
       맞춤법반영: '아니오',
       근거범위: (ev === '지문만' || ev === '지문밖허용') ? ev : '',
       루브릭: rubric
@@ -695,10 +741,19 @@ async function adminDraftFromPdf(token, files) {
   });
   if (!items.length) throw new Error('PDF에서 서술형·논술형 문항을 찾지 못했습니다.');
 
+  var groups = {};
+  items.forEach(function (q) { if (q.문제) groups[q.문제] = true; });
+  var feedback = (draft['피드백'] || []).map(function (f) {
+    return { 문제: String(f['문제'] || '').trim(), 상: String(f['상'] || '').trim(), 중: String(f['중'] || '').trim(),
+             하: String(f['하'] || '').trim(), 상기준: '', 중기준: '' };
+  }).filter(function (f) { return groups[f.문제] && (f.상 || f.중 || f.하); });
+  if (feedback.length) notes.push('문제별 피드백 문구를 넣었습니다. 아래 [문제별 피드백]에서 상·중·하 점수 구간을 확인하세요.');
+
   var passage = String(draft['지문'] || '');
   var summary = String(draft['AI지문요약'] || '').trim();
   return {
     평가명: String(draft['평가명'] || '').trim(),
+    교과명: String(draft['교과명'] || '').trim(),
     지문제목: String(draft['지문제목'] || ''),
     지문: passage,
     AI지문방식: summary && passage.length > 800 ? '요약' : '전체',
@@ -706,6 +761,7 @@ async function adminDraftFromPdf(token, files) {
     대상학급: '전체',
     공개여부: '비공개',
     문항: items,
+    피드백: feedback,
     확인할점: notes,
     모델: LAST_MODEL_USED || getGeminiModel_()
   };
@@ -718,11 +774,30 @@ async function adminDraftFromPdf(token, files) {
 
 var PROXY_BLANK = '(답안 없음)';
 
-/** 대리 제출 화면에 필요한 것: 문항, 학생, 이미 낸 답안 */
-function teacherGetProxyForm(token, evalId, number) {
+/** 우리 반 대상 평가의 문항 (대리 제출용) */
+function proxyItems_(token, evalId) {
   var s = myClass_(token);
   var e = findRow_('평가', '평가ID', evalId);
   if (!e || !isTargetClass_(e, s.classroom)) throw new Error('우리 반 대상 평가가 아닙니다.');
+  return {
+    s: s, e: e,
+    items: itemsOfEvaluation_(evalId).map(function (q) {
+      return { 문항ID: q['문항ID'], 순서: q['순서'], 문항: q['문항'], 배점: q['배점'], 문제: q['문제'],
+               교사채점: q['교사채점'], 글자수제한: itemLimit_(q) };
+    })
+  };
+}
+
+/** 반 전체 올리기 화면용 문항 목록 */
+function teacherGetProxyItems(token, evalId) {
+  var p = proxyItems_(token, evalId);
+  return { 평가: { 평가ID: evalId, 평가명: p.e['평가명'], 공개여부: p.e['공개여부'] }, 문항: p.items };
+}
+
+/** 대리 제출 화면에 필요한 것: 문항, 학생, 이미 낸 답안 */
+function teacherGetProxyForm(token, evalId, number) {
+  var p = proxyItems_(token, evalId);
+  var s = p.s, e = p.e;
   var num = String(number || '').trim();
   var st = readAll_('학생').filter(function (r) { return String(r['학급']) === String(s.classroom) && numEq_(r['번호'], num); })[0];
   if (!st) throw new Error(num + '번 학생을 찾을 수 없습니다.');
@@ -736,10 +811,9 @@ function teacherGetProxyForm(token, evalId, number) {
     학생: { 번호: st['번호'], 이름: st['이름'] },
     제출됨: mine.length > 0,
     확정문항수: mine.filter(function (a) { return a['상태'] === ST_CONFIRMED; }).length,
-    문항: itemsOfEvaluation_(evalId).map(function (q) {
-      var a = byItem[q['문항ID']];
-      return { 문항ID: q['문항ID'], 순서: q['순서'], 문항: q['문항'], 배점: q['배점'],
-               글자수제한: itemLimit_(q), 답안: a ? String(a['답안'] || '') : '' };
+    문항: p.items.map(function (q) {
+      var a = byItem[q.문항ID];
+      return Object.assign({}, q, { 답안: a ? String(a['답안'] || '') : '' });
     })
   };
 }
@@ -768,12 +842,11 @@ function proxyReadSchema_() {
   };
 }
 
-/** 사진·PDF 속 손글씨 답안을 문항별 글로 옮긴다 (저장하지 않음) */
-async function teacherReadAnswerFiles(token, evalId, number, files) {
-  var form = teacherGetProxyForm(token, evalId, number);
+/** 첨부 파일 검사 → Gemini parts */
+function proxyParts_(files) {
   var list = (files || []).filter(function (f) { return f && f.data; });
   if (!list.length) throw new Error('답안지 사진이나 PDF를 골라 주세요.');
-  if (list.length > 8) throw new Error('파일은 한 번에 8개까지 넣을 수 있습니다.');
+  if (list.length > 12) throw new Error('한 학생의 파일은 12개까지 넣을 수 있습니다.');
   var total = 0;
   list.forEach(function (f) {
     var m = String(f.mime || '');
@@ -782,28 +855,47 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
     }
     total += String(f.data).length;
   });
-  if (total > 9 * 1024 * 1024) throw new Error('파일이 너무 큽니다. 모두 합쳐 6MB 이하로 줄여 주세요.');
+  if (total > 18 * 1024 * 1024) throw new Error('파일이 너무 큽니다. 한 학생 분량을 13MB 이하로 줄여 주세요. (스캔 해상도를 150~200dpi로 낮추면 됩니다)');
+  return list.map(function (f) { return { inline_data: { mime_type: f.mime, data: f.data } }; });
+}
 
-  var qs = form.문항.map(function (q) { return q.순서 + '번: ' + String(q.문항 || '').replace(/\s+/g, ' ').slice(0, 300); }).join('\n');
-  var prompt = [
-    '첨부한 사진·PDF는 초등학생이 종이에 손으로 쓴 서·논술형 답안지입니다.',
+function proxyPrompt_(items) {
+  var qs = items.map(function (q) {
+    return q.순서 + '번' + (q.문제 ? ' (문제 ' + q.문제 + ')' : '') + (q.교사채점 === '예' ? ' [그리기·표시 문항]' : '') + ': ' +
+      String(q.문항 || '').replace(/\s+/g, ' ').slice(0, 300);
+  }).join('\n');
+  return [
+    '첨부한 사진·PDF는 초등학생 한 명이 종이에 손으로 쓴 서·논술형 답안지(시험지에 직접 쓴 것일 수 있음)입니다.',
     '아래 문항 번호별로 학생이 쓴 답을 글자 그대로 옮겨 적으세요.',
     '',
     '[문항]',
     qs,
     '',
     '[규칙]',
-    '- 맞춤법·띄어쓰기·문장을 고치지 말고 학생이 쓴 그대로 옮깁니다. 지운 글씨(줄 긋거나 지운 것)는 옮기지 않습니다.',
+    '- 맞춤법·띄어쓰기·계산 실수를 고치지 말고 학생이 쓴 그대로 옮깁니다. 지운 글씨(줄 긋거나 지운 것)는 옮기지 않습니다.',
+    '- 인쇄된 문항 글자는 옮기지 않습니다. 다만 답 칸에 인쇄된 이름(예: "판단에 대한 이유:", "풀이과정:", "비례식:", "(답: 원)", 표의 칸 이름)이 있으면 "[풀이과정] …", "[답] 100000원"처럼 칸 이름을 붙여 옮깁니다.',
+    '- 인쇄된 선택지(예: "옳다 / 옳지 않다") 중 학생이 동그라미 치거나 표시한 것은 "[판단] 옳지 않다"처럼 적습니다. 표시가 없거나 둘 다 표시했으면 그대로 적고 확인할점에 씁니다.',
+    '- 표 안에 쓴 답은 "(나) 여름 / (라) 겨울"처럼 칸 이름과 함께 옮깁니다.',
+    '- 분수는 3/4처럼, 대분수는 1과 3/4처럼 적습니다. 수식 기호(×, ÷, =)와 단위는 쓴 그대로 둡니다.',
+    '- [그리기·표시 문항]은 "[그림] 2층: 왼쪽 뒤, 가운데 …"처럼 학생이 그리거나 표시한 내용을 짧게 설명합니다. 아무것도 없으면 빈 문자열입니다.',
     '- 문단을 나눈 곳만 줄을 바꿉니다. 칸이 좁아서 줄이 바뀐 곳은 이어 씁니다.',
     '- 읽을 수 없는 글자는 [?]로 적고 읽기어려움을 true로 합니다.',
-    '- 인쇄된 문항 글자는 옮기지 않습니다. 답이 비어 있으면 빈 문자열로 둡니다.',
-    '- 어느 문항의 답인지 헷갈리거나, 위 문항에 없는 답이 있으면 확인할점에 적습니다.',
-    '- 답안지에 적힌 이름과 번호가 보이면 적힌이름, 적힌번호에 넣습니다.',
+    '- 답이 비어 있으면 빈 문자열로 둡니다. 어느 문항의 답인지 헷갈리면 확인할점에 적습니다.',
+    '- 답안지 위쪽에 적힌 번호와 이름을 적힌번호, 적힌이름에 넣습니다. (반)과 (번)을 헷갈리지 않습니다.',
+    '- 다른 학생의 답안지가 섞여 있는 것 같으면(이름·번호·글씨가 바뀜) 확인할점에 적습니다.',
     '지정된 JSON 형식으로만 답하세요.'
   ].join('\n');
+}
 
-  var parts = list.map(function (f) { return { inline_data: { mime_type: f.mime, data: f.data } }; });
-  parts.push({ text: prompt });
+/**
+ * 사진·PDF 속 손글씨 답안을 문항별 글로 옮긴다 (저장하지 않음)
+ * number 를 비우면(반 전체 올리기) 답안지에 적힌 번호·이름으로 학생을 찾는다.
+ */
+async function teacherReadAnswerFiles(token, evalId, number, files) {
+  var p = proxyItems_(token, evalId);
+  if (!p.items.length) throw new Error('문항이 등록되지 않은 평가입니다.');
+  var parts = proxyParts_(files);
+  parts.push({ text: proxyPrompt_(p.items) });
 
   var out;
   try {
@@ -816,29 +908,58 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
   var byNo = {};
   (out['문항들'] || []).forEach(function (r) { byNo[Number(r['문항번호'])] = r; });
   var answers = {};
-  form.문항.forEach(function (q) {
+  var unread = 0;
+  p.items.forEach(function (q) {
     var r = byNo[Number(q.순서)];
     var t = r ? String(r['답안'] || '').trim() : '';
     answers[q.문항ID] = t;
-    if (!t) notes.push(q.순서 + '번 답을 찾지 못했습니다. 비어 있으면 그대로 두세요.');
-    else if (r['읽기어려움'] || /\[\?\]/.test(t)) notes.push(q.순서 + '번에 읽기 어려운 글씨가 있습니다. [?] 부분을 답안지와 비교해 고쳐 주세요.');
+    if (!t) { notes.push(q.순서 + '번 답을 찾지 못했습니다. 비어 있으면 그대로 두세요.'); return; }
+    if (r['읽기어려움'] || /\[\?\]/.test(t)) { unread++; notes.push(q.순서 + '번에 읽기 어려운 글씨가 있습니다. [?] 부분을 답안지와 비교해 고쳐 주세요.'); }
     if (t.length > q.글자수제한) notes.push(q.순서 + '번은 ' + t.length + '자로 글자 수 제한(' + q.글자수제한 + '자)보다 깁니다.');
   });
-  var nm = String(out['적힌이름'] || '').replace(/\s+/g, '');
-  if (nm && nm !== String(form.학생.이름).replace(/\s+/g, '')) {
-    notes.unshift('답안지에 적힌 이름은 "' + out['적힌이름'] + '"입니다. ' + form.학생.번호 + '번 ' + form.학생.이름 + ' 학생의 답안지가 맞는지 확인하세요.');
+
+  // 학생 찾기
+  var written = { 번호: String(out['적힌번호'] || '').replace(/[^0-9]/g, ''), 이름: String(out['적힌이름'] || '').trim() };
+  var roster = readAll_('학생').filter(function (r) { return String(r['학급']) === String(p.s.classroom); });
+  var norm = function (x) { return String(x || '').replace(/\s+/g, ''); };
+  var target = null, match = '';
+  if (String(number || '').trim()) {
+    target = roster.filter(function (r) { return numEq_(r['번호'], String(number).trim()); })[0] || null;
+    if (!target) throw new Error(number + '번 학생을 찾을 수 없습니다.');
+    if (written.이름 && norm(written.이름) !== norm(target['이름'])) {
+      notes.unshift('답안지에 적힌 이름은 "' + written.이름 + '"입니다. ' + target['번호'] + '번 ' + target['이름'] + ' 학생의 답안지가 맞는지 확인하세요.');
+    }
+    if (written.번호 && Number(written.번호) !== Number(target['번호'])) {
+      notes.unshift('답안지에 적힌 번호는 ' + written.번호 + '번입니다. ' + target['번호'] + '번 학생의 답안지가 맞는지 확인하세요.');
+    }
+    match = '지정';
+  } else {
+    var byNum = written.번호 ? roster.filter(function (r) { return Number(r['번호']) === Number(written.번호); })[0] : null;
+    var byName = written.이름 ? roster.filter(function (r) { return norm(r['이름']) === norm(written.이름); }) : [];
+    if (byNum && (!written.이름 || norm(byNum['이름']) === norm(written.이름))) { target = byNum; match = '번호·이름'; }
+    else if (byName.length === 1) {
+      target = byName[0]; match = '이름';
+      if (written.번호) notes.unshift('적힌 번호(' + written.번호 + '번)와 이름이 명렬표와 다릅니다. 이름으로 ' + target['번호'] + '번을 골랐습니다.');
+    } else if (byNum) {
+      target = byNum; match = '번호';
+      notes.unshift('적힌 이름 "' + written.이름 + '"이(가) ' + byNum['번호'] + '번 ' + byNum['이름'] + '과(와) 다릅니다. 학생을 확인하세요.');
+    } else {
+      notes.unshift('답안지의 번호·이름(' + (written.번호 || '번호 없음') + ', ' + (written.이름 || '이름 없음') + ')으로 학생을 찾지 못했습니다. 학생을 직접 고르세요.');
+    }
   }
-  var no = String(out['적힌번호'] || '').replace(/[^0-9]/g, '');
-  if (no && Number(no) !== Number(form.학생.번호)) {
-    notes.unshift('답안지에 적힌 번호는 ' + no + '번입니다. ' + form.학생.번호 + '번 학생의 답안지가 맞는지 확인하세요.');
-  }
-  return { 답안: answers, 확인할점: notes, 모델: LAST_MODEL_USED || getGeminiModel_() };
+
+  return {
+    답안: answers, 확인할점: notes, 읽기어려움: unread,
+    적힌번호: written.번호, 적힌이름: written.이름,
+    학생: target ? { 번호: target['번호'], 이름: target['이름'] } : null, 찾은방법: match,
+    모델: LAST_MODEL_USED || getGeminiModel_()
+  };
 }
 
 /** 교사가 확인한 답안을 그 학생 이름으로 제출. replace 이면 이미 낸 답안(확정 점수 포함)을 지우고 새로 낸다 */
 function teacherSubmitForStudent(token, evalId, number, answerMap, replace) {
   var form = teacherGetProxyForm(token, evalId, number);
-  var s = getSession_(token);
+  var s = myClass_(token);
   if (!form.문항.length) throw new Error('문항이 등록되지 않은 평가입니다.');
   var map = answerMap || {};
   var filled = 0;
@@ -857,7 +978,7 @@ function teacherSubmitForStudent(token, evalId, number, answerMap, replace) {
     appendRow_('답안', {
       '답안ID': newId_('A'), '평가ID': evalId, '문항ID': q.문항ID,
       '학급': s.classroom, '번호': form.학생.번호, '이름': form.학생.이름,
-      '답안': t || PROXY_BLANK, '제출시각': now, '상태': ST_SUBMITTED,
+      '답안': t || PROXY_BLANK, '제출시각': now, '상태': initialStatus_(q),
       'AI평가내용': '', 'AI요소별점수': '', 'AI예상점수': '', '확정점수': '', '확정시각': '', '확정교사': '', 'AI모델': ''
     });
   });

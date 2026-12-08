@@ -23,11 +23,12 @@
 var APP_INFO = {
   이름: '서·논술형 평가 보조 시스템',
   만든이: '푸르이든',
-  버전: '2.21'
+  버전: '2.31'
 };
 
 /** 변경 기록 (최신이 위). 날짜를 모르는 예전 기록은 비워 둔다. */
 var CHANGELOG = [
+  { 버전: '2.31', 날짜: '2026-12-08', 구분: '구조', 내용: '학기말 양식 반영 — 채점 유의사항, 교사 직접 채점 문항, 문제 묶음과 상·중·하 피드백(결과 PDF), PDF로 평가 만들기가 유의사항·예상 오답·피드백까지 읽기, 반 전체 답안지 한 번에 올리기(1명당 장 수로 나눠 AI가 학생 찾기)' },
   { 버전: '2.21', 날짜: '2026-12-08', 구분: '구조', 내용: '교사 대신 제출 — 종이 답안지 사진·PDF를 AI가 옮겨 적고 교사가 확인해 학생 이름으로 제출(비공개 평가도 가능, 다시 제출 지원)' },
   { 버전: '2.11', 날짜: '2026-12-08', 구분: '수정', 내용: '관리자(최고관리자 포함)가 교사 화면에서 학급을 골라 모든 반의 답안·점수를 보고 채점할 수 있게 함' },
   { 버전: '2.10', 날짜: '2026-12-08', 구분: '구조', 내용: 'PDF로 평가 만들기 — 시험지·답안지(채점 기준표) PDF를 AI가 읽어 출제 화면을 채움(확인할 점 표시, 확인 후 저장)' },
@@ -78,6 +79,7 @@ var ST_AI_RUNNING = 'AI평가중';
 var ST_AI_DONE = 'AI평가완료';
 var ST_AI_FAIL = 'AI평가실패';
 var ST_CONFIRMED = '확정';
+var ST_TEACHER = '교사채점대기';   // AI가 채점하지 않는 문항(그리기 등) — 선생님이 직접 점수를 넣는다
 
 /** 글자 수 상한 (시트 셀 한도 5만 자 대비) */
 var MAX_ANSWER_LEN = 8000;
@@ -122,9 +124,10 @@ var SCHEMA = {
   '학생':   [['학생ID','text'],['학급','text'],['번호','text'],['이름','text'],['비밀번호해시','text'],['등록일','datetime']],
   '교과':   [['교과ID','text'],['교과명','text'],['등록일','datetime']],
   '평가':   [['평가ID','text'],['교과ID','text'],['평가명','text'],['지문제목','text'],['지문','text'],['대상학급','text'],['공개여부','text'],['등록일','datetime'],
-             ['AI지문방식','text'],['AI지문요약','text']],
+             ['AI지문방식','text'],['AI지문요약','text'],['피드백','text']],
   '문항':   [['문항ID','text'],['평가ID','text'],['순서','number'],['유형','text'],['배점','number'],['문항지문','text'],['문항','text'],['예시답안','text'],
-             ['글자수제한','number'],['인정표현','text'],['맞춤법반영','text'],['근거범위','text']],
+             ['글자수제한','number'],['인정표현','text'],['맞춤법반영','text'],['근거범위','text'],
+             ['채점유의사항','text'],['교사채점','text'],['문제','text']],
   '루브릭': [['루브릭ID','text'],['평가ID','text'],['문항ID','text'],['순서','number'],['평가요소','text'],['수준','text'],['기준내용','text'],['점수','number'],
              ['수준예시','text']],
   '답안':   [['답안ID','text'],['평가ID','text'],['문항ID','text'],['학급','text'],['번호','text'],['이름','text'],['답안','text'],['제출시각','datetime'],['상태','text'],['AI평가내용','text'],['AI요소별점수','text'],['AI예상점수','number'],['확정점수','number'],['확정시각','datetime'],['확정교사','text'],['AI모델','text'],
@@ -1017,8 +1020,96 @@ function adminGetEvaluation(token, evalId) {
     AI지문요약: e['AI지문요약'],
     대상학급: e['대상학급'],
     공개여부: e['공개여부'],
+    피드백: parseFeedback_(e),
     문항: itemsOfEvaluation_(evalId)
   };
+}
+
+/* ------------------------------------------------------------
+ * 문제 묶음과 상·중·하 피드백
+ *   문항의 '문제' 칸이 같으면 한 문제로 묶는다 (예: 문제 1의 (1)(2)).
+ *   비어 있으면 문항 하나가 한 문제다.
+ *   평가의 '피드백' 칸 = JSON [{문제, 상기준, 중기준, 상, 중, 하}]
+ * ---------------------------------------------------------- */
+
+function groupKey_(q) {
+  var g = String(q['문제'] || '').trim();
+  return g ? g : ('#' + q['순서']);
+}
+
+function groupLabel_(key) {
+  return key.charAt(0) === '#' ? key.substring(1) + '번 문항' : '문제 ' + key;
+}
+
+/** 문항 순서대로 묶음 목록 [{key, label, items, max}] */
+function groupsOf_(items) {
+  var map = {}, order = [];
+  items.forEach(function (q) {
+    var k = groupKey_(q);
+    if (!map[k]) { map[k] = { key: k, label: groupLabel_(k), items: [], max: 0 }; order.push(k); }
+    map[k].items.push(q);
+    map[k].max += Number(q['배점']) || 0;
+  });
+  return order.map(function (k) { map[k].max = Math.round(map[k].max * 100) / 100; return map[k]; });
+}
+
+function parseFeedback_(evalRow) {
+  var raw = String((evalRow && evalRow['피드백']) || '').trim();
+  if (!raw) return [];
+  try { var v = JSON.parse(raw); return Array.isArray(v) ? v : []; } catch (err) { return []; }
+}
+
+/** 저장할 피드백만 골라 정리한다 (문구가 하나도 없는 묶음은 버린다) */
+function normalizeFeedback_(list, items) {
+  var groups = {};
+  groupsOf_(items.map(function (q, i) { return { 문제: q['문제'], 순서: i + 1, 배점: q['배점'] }; }))
+    .forEach(function (g) { groups[g.key] = g; });
+  var out = [];
+  (list || []).forEach(function (f) {
+    var k = String(f['문제'] || '').trim();
+    var g = groups[k];
+    if (!g) return;
+    var txt = { 상: String(f['상'] || '').trim(), 중: String(f['중'] || '').trim(), 하: String(f['하'] || '').trim() };
+    if (!txt.상 && !txt.중 && !txt.하) return;
+    var hi = Number(f['상기준']), mid = Number(f['중기준']);
+    if (f['상기준'] === '' || isNaN(hi)) hi = g.max;
+    if (f['중기준'] === '' || isNaN(mid)) mid = Math.ceil(g.max / 2);
+    if (hi < 0 || hi > g.max || mid < 0 || mid > hi) {
+      throw new Error(g.label + ' 피드백의 점수 구간을 확인하세요. (0 ≤ 중 기준 ≤ 상 기준 ≤ ' + g.max + '점)');
+    }
+    out.push({ 문제: k, 상기준: hi, 중기준: mid, 상: txt.상, 중: txt.중, 하: txt.하 });
+  });
+  return out;
+}
+
+/**
+ * 학생 한 명의 문제별 결과와 피드백.
+ * 묶음의 모든 문항이 확정되었을 때만 수준과 피드백을 낸다.
+ */
+function feedbackFor_(evalRow, items, rows) {
+  var fb = {};
+  parseFeedback_(evalRow).forEach(function (f) { fb[f['문제']] = f; });
+  var byItem = {};
+  rows.forEach(function (a) { byItem[a['문항ID']] = a; });
+  return groupsOf_(items).map(function (g) {
+    var done = g.items.every(function (q) {
+      var a = byItem[q['문항ID']];
+      return a && a['상태'] === ST_CONFIRMED && a['확정점수'] !== '';
+    });
+    var score = 0;
+    g.items.forEach(function (q) { var a = byItem[q['문항ID']]; if (a) score += Number(a['확정점수']) || 0; });
+    score = Math.round(score * 100) / 100;
+    var f = fb[g.key];
+    var level = '', text = '';
+    if (done && f) {
+      level = score >= Number(f['상기준']) ? '상' : (score >= Number(f['중기준']) ? '중' : '하');
+      text = f[level] || '';
+    }
+    return {
+      문제: g.key, 이름: g.label, 문항순서: g.items.map(function (q) { return q['순서']; }),
+      만점: g.max, 점수: done ? score : '', 확정: done, 수준: level, 피드백: text, 피드백있음: !!f
+    };
+  });
 }
 
 /** AI에 지문을 보내는 방식. 예전 평가(빈 칸)는 전체로 본다 */
@@ -1070,6 +1161,9 @@ function itemsOfEvaluation_(evalId) {
         인정표현: q['인정표현'],
         맞춤법반영: q['맞춤법반영'] === '예' ? '예' : '아니오',
         근거범위: normEvidence_(q['근거범위']),
+        채점유의사항: q['채점유의사항'] || '',
+        교사채점: q['교사채점'] === '예' ? '예' : '아니오',
+        문제: String(q['문제'] || '').trim(),
         루브릭: rubricByItem[q['문항ID']] || []
       };
     });
@@ -1111,7 +1205,7 @@ function adminSaveEvaluation(token, data) {
     var sc = Number(q['배점']);
     if (isNaN(sc) || sc <= 0) throw new Error(no + '의 배점을 1점 이상으로 입력하세요.');
 
-    if (!String(q['예시답안'] || '').trim()) throw new Error(no + '의 예시 답안을 입력하세요. AI 채점의 기준이 됩니다.');
+    if (q['교사채점'] !== '예' && !String(q['예시답안'] || '').trim()) throw new Error(no + '의 예시 답안을 입력하세요. AI 채점의 기준이 됩니다.');
 
     if (normEvidence_(q['근거범위']) === EVIDENCE_PASSAGE_ONLY && mode === PASSAGE_NONE) {
       throw new Error(no + '은 "지문에 있는 근거만 인정"인데, AI에 지문을 보내지 않도록 되어 있습니다. ' +
@@ -1178,7 +1272,8 @@ function adminSaveEvaluation(token, data) {
     '대상학급': targetText,
     '공개여부': data['공개여부'] === '공개' ? '공개' : '비공개',
     'AI지문방식': mode,
-    'AI지문요약': summary
+    'AI지문요약': summary,
+    '피드백': JSON.stringify(normalizeFeedback_(data['피드백'], items))
   };
 
   if (evalId) {
@@ -1199,6 +1294,7 @@ function adminSaveEvaluation(token, data) {
   var oldRubric = readAll_('루브릭').filter(function (r) { return r['평가ID'] === evalId; });
   deleteRowsGrouped_('루브릭', oldRubric.map(function (r) { return r._row; }));
 
+  var savedItems = {};
   items.forEach(function (q, i) {
     var itemId = q['문항ID'] || newId_('Q');
     appendRow_('문항', {
@@ -1213,8 +1309,12 @@ function adminSaveEvaluation(token, data) {
       '글자수제한': Math.round(Number(q['글자수제한'])),
       '인정표현': String(q['인정표현'] || '').trim(),
       '맞춤법반영': q['맞춤법반영'] === '예' ? '예' : '아니오',
-      '근거범위': normEvidence_(q['근거범위'])
+      '근거범위': normEvidence_(q['근거범위']),
+      '채점유의사항': String(q['채점유의사항'] || '').trim(),
+      '교사채점': q['교사채점'] === '예' ? '예' : '아니오',
+      '문제': String(q['문제'] || '').trim().substring(0, 20)
     });
+    savedItems[itemId] = q['교사채점'] === '예';
 
     (q['루브릭'] || []).forEach(function (r, j) {
       var el = String(r['평가요소'] || '').trim();
@@ -1234,7 +1334,23 @@ function adminSaveEvaluation(token, data) {
     });
   });
 
+  // 교사 직접 채점으로 바꾸거나 되돌린 문항 — 이미 낸 답안의 상태를 맞춘다
+  readAll_('답안').forEach(function (a) {
+    if (a['평가ID'] !== evalId || !(a['문항ID'] in savedItems)) return;
+    var teacher = savedItems[a['문항ID']];
+    if (teacher && (a['상태'] === ST_SUBMITTED || a['상태'] === ST_AI_FAIL || a['상태'] === ST_AI_RUNNING)) {
+      writeCell_(getSheet_('답안'), '답안', a._row, '상태', ST_TEACHER);
+    } else if (!teacher && a['상태'] === ST_TEACHER) {
+      writeCell_(getSheet_('답안'), '답안', a._row, '상태', ST_SUBMITTED);
+    }
+  });
+
   return { ok: true, 평가ID: evalId };
+}
+
+/** 제출할 때 문항의 첫 상태 */
+function initialStatus_(q) {
+  return q['교사채점'] === '예' ? ST_TEACHER : ST_SUBMITTED;
 }
 
 function rubricByElementMax_(rubric) {
@@ -1432,6 +1548,7 @@ function adminGetAiReview(token, evalId) {
       return {
         순서: q['순서'], 유형: q['유형'], 배점: q['배점'], 문항: q['문항'], 예시답안: q['예시답안'],
         인정표현: q['인정표현'], 맞춤법반영: q['맞춤법반영'], 근거범위: q['근거범위'], 루브릭: q['루브릭'],
+        채점유의사항: q['채점유의사항'], 교사채점: q['교사채점'],
         통계: stats[q['문항ID']]
       };
     }),
@@ -1827,9 +1944,11 @@ function summarizeStatus_(rows, itemCount) {
   var confirmed = rows.filter(function (r) { return r['상태'] === ST_CONFIRMED; }).length;
   if (confirmed === itemCount && itemCount > 0) return ST_CONFIRMED;
   if (confirmed > 0) return '일부확정';
-  if (rows.some(function (r) { return r['상태'] === ST_AI_FAIL; })) return ST_AI_FAIL;
-  if (rows.every(function (r) { return r['상태'] === ST_AI_DONE; })) return ST_AI_DONE;
-  if (rows.some(function (r) { return r['상태'] === ST_AI_RUNNING; })) return ST_AI_RUNNING;
+  var ai = rows.filter(function (r) { return r['상태'] !== ST_TEACHER; });
+  if (!ai.length) return ST_TEACHER;
+  if (ai.some(function (r) { return r['상태'] === ST_AI_FAIL; })) return ST_AI_FAIL;
+  if (ai.every(function (r) { return r['상태'] === ST_AI_DONE; })) return ST_AI_DONE;
+  if (ai.some(function (r) { return r['상태'] === ST_AI_RUNNING; })) return ST_AI_RUNNING;
   return ST_SUBMITTED;
 }
 
@@ -1976,6 +2095,9 @@ function teacherGetStudentAnswers(token, evalId, number) {
       문항: q['문항'],
       예시답안: q['예시답안'],
       루브릭: q['루브릭'],
+      채점유의사항: q['채점유의사항'],
+      교사채점: q['교사채점'],
+      문제: q['문제'],
       답안ID: a ? a['답안ID'] : '',
       답안: a ? a['답안'] : '',
       상태: a ? a['상태'] : '미제출',
@@ -2001,6 +2123,7 @@ function teacherGetStudentAnswers(token, evalId, number) {
     문항수: items.length,
     확정합: confirmed.length ? sumNum_(confirmed, '확정점수') : '',
     AI예상합: sumNum_(mine, 'AI예상점수'),
+    피드백: feedbackFor_(e, items, mine),
     문항: list
   };
 }
@@ -2038,6 +2161,8 @@ function reportCss_() {
     '.lb{font-size:9pt;color:#6b7280;font-weight:bold;margin-bottom:2px;}',
     '.note{background:#fdf4e3;}',
     '.fail{color:#b42318;}',
+    '.fb{border-color:#c9d3ff;}',
+    '.fb .ih{background:#e8f6ee;}',
     '.foot{color:#9ca3af;font-size:8.5pt;margin-top:8px;}'
   ].join('');
 }
@@ -2057,6 +2182,11 @@ function studentReportHtml_(ev, items, stu, rows, maxScore) {
   h.push('<table class="sum"><tr><td class="k">점수</td><td><b>' + total + ' / ' + maxScore + '</b>' +
          (pending ? ' (채점 중인 문항 있음)' : '') + '</td></tr></table>');
 
+  var fbByLast = {};
+  feedbackFor_(ev, items, rows).forEach(function (g) {
+    if (g.피드백) fbByLast[g.문항순서[g.문항순서.length - 1]] = g;
+  });
+
   items.forEach(function (q) {
     var a = byItem[q['문항ID']];
     h.push('<div class="item">');
@@ -2068,9 +2198,20 @@ function studentReportHtml_(ev, items, stu, rows, maxScore) {
     if (a && a['상태'] !== ST_AI_FAIL && String(a['AI평가내용'] || '').trim()) {
       result = String(a['AI평가내용']).replace(/AI가 이 요소를 판정하지 않았습니다\./g, '판정 없음');
     }
-    h.push('<div class="sec"><div class="lb">평가 결과</div>' +
-           (result ? htmlLines_(result) : '평가 결과가 아직 없습니다.') + '</div>');
+    var conf = a && a['상태'] === ST_CONFIRMED && a['확정점수'] !== '';
+    if (q['교사채점'] === '예') {
+      h.push('<div class="sec"><div class="lb">평가 결과</div>' +
+             (conf ? '선생님이 채점했습니다. (' + a['확정점수'] + ' / ' + q['배점'] + '점)' : '선생님이 채점하는 중입니다.') + '</div>');
+    } else {
+      h.push('<div class="sec"><div class="lb">평가 결과</div>' +
+             (result ? htmlLines_(result) : '평가 결과가 아직 없습니다.') + '</div>');
+    }
     h.push('</div>');
+    var g = fbByLast[q['순서']];
+    if (g) {
+      h.push('<div class="item fb"><div class="ih">' + escHtml_(g.이름) + ' 피드백 — ' + g.점수 + ' / ' + g.만점 + '점 · ' + g.수준 + '</div>' +
+             '<div class="sec">' + htmlLines_(g.피드백) + '</div></div>');
+    }
   });
   return h.join('');
 }
@@ -2212,7 +2353,9 @@ function teacherUnconfirmScore(token, answerId) {
   writeCell_(sh, '답안', a._row, '확정점수', '');
   writeCell_(sh, '답안', a._row, '확정시각', '');
   writeCell_(sh, '답안', a._row, '확정교사', '');
-  writeCell_(sh, '답안', a._row, '상태', a['AI예상점수'] === '' ? ST_SUBMITTED : ST_AI_DONE);
+  var q = findRow_('문항', '문항ID', a['문항ID']);
+  var back = a['AI예상점수'] !== '' ? ST_AI_DONE : (q && q['교사채점'] === '예' ? ST_TEACHER : ST_SUBMITTED);
+  writeCell_(sh, '답안', a._row, '상태', back);
   return { ok: true };
 }
 
@@ -2587,7 +2730,7 @@ function studentSubmitAnswer(token, evalId, answerMap) {
         '이름': s.name,
         '답안': String(map[q['문항ID']]),
         '제출시각': now,
-        '상태': ST_SUBMITTED,
+        '상태': initialStatus_(q),
         'AI평가내용': '',
         'AI요소별점수': '',
         'AI예상점수': '',

@@ -7,7 +7,13 @@ Module._load = function (req, ...rest) { return req === 'firebase-admin' ? fake.
 global.fetch = async (url, opt) => {
   const parts = JSON.parse(opt.body).contents[0].parts;
   if (parts[0].inline_data) {
-    const r = { 문항들: [{ 문항번호: 1, 답안: '일회용품 사용을 줄[?]자. 왜냐하면 쓰레기가 많아지기 때문이다.', 읽기어려움: true }], 적힌이름: '김하늘', 적힌번호: '1', 확인할점: [] };
+    global.__readN = (global.__readN || 0) + 1;
+    const nos = [...parts[parts.length - 1].text.matchAll(/^(\d+)번/gm)].map(m => Number(m[1]));
+    const names = ['김하늘', '이바다', '박구름'];
+    const k = (global.__readN - 1) % 3;
+    await new Promise(r => setTimeout(r, 300));
+    const r = { 문항들: nos.map(n => ({ 문항번호: n, 답안: n === 1 ? '[판단] 옳지 않다 [이유] 12-8-1=3이므로 3개입[?]다.' : '[그림] 2층에 3개', 읽기어려움: n === 1 })),
+      적힌이름: names[k], 적힌번호: String(k + 1), 확인할점: [] };
     return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
   }
   const prompt = parts[0].text;
@@ -50,7 +56,10 @@ http.createServer(async (req, res) => {
         const auth = !uid ? null : uid.startsWith('g:')
           ? { uid, token: { email: uid.slice(2), email_verified: true, firebase: { sign_in_provider: 'google.com' } } }
           : { uid, token: { firebase: { sign_in_provider: 'password' } } };
-        data = await api.run({ data: b, auth, rawRequest: {} });
+        // 실제 함수처럼 한 인스턴스는 한 번에 한 요청만 (concurrency 1)
+        const run = (global.__q || Promise.resolve()).then(() => api.run({ data: b, auth, rawRequest: {} }));
+        global.__q = run.catch(() => {});
+        data = await run;
       }
       return send(200, 'application/json', JSON.stringify({ data: data === undefined ? null : data }));
     } catch (e) { return send(200, 'application/json', JSON.stringify({ error: e.message })); }

@@ -15,13 +15,19 @@ global.fetch = async (url, opt) => {
   if (/models\?/.test(url)) return { status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] }] }) };
   const parts = JSON.parse(opt.body).contents[0].parts;
   if (parts[0].inline_data && /손으로 쓴/.test(parts[parts.length - 1].text)) {
-    const r = { 문항들: [{ 문항번호: 1, 답안: '일회용품을 줄[?]자', 읽기어려움: true }], 적힌이름: '홍길동', 적힌번호: '2', 확인할점: [] };
+    const exam = /\(문제 1\)/.test(parts[parts.length - 1].text);
+    const r = exam
+      ? { 문항들: [{ 문항번호: 1, 답안: '[판단] 옳지 않다 [이유] 12-8-1=3' }, { 문항번호: 2, 답안: '[그림] 2층에 3개' }], 적힌이름: '이바다', 적힌번호: '2', 확인할점: [] }
+      : { 문항들: [{ 문항번호: 1, 답안: '일회용품을 줄[?]자', 읽기어려움: true }], 적힌이름: '홍길동', 적힌번호: '2', 확인할점: [] };
     return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
   }
   if (parts[0].inline_data) {
-    const d = { 평가명: '3단원 주장', 지문: '', AI지문요약: '', 문항: [
-      { 유형: '서술형', 배점: 5, 문항: '주장을 쓰시오', 예시답안: '줄이자', 근거범위: '지문만', 루브릭: [
-        { 평가요소: '주장', 수준: '상', 기준내용: '썼다', 점수: 3 }, { 평가요소: '주장', 수준: '하', 기준내용: '없다', 점수: 0 }] } ],
+    const d = { 평가명: '3단원 주장', 교과명: '국어', 지문: '', AI지문요약: '', 문항: [
+      { 문제: '1', 유형: '서술형', 배점: 5, 문항: '주장을 쓰시오', 예시답안: '줄이자', 근거범위: '지문만', 채점유의사항: '의미가 같으면 인정', 루브릭: [
+        { 평가요소: '주장', 수준: '상', 기준내용: '썼다', 점수: 3, 수준예시: '오답 예: 몰라요' }, { 평가요소: '주장', 수준: '하', 기준내용: '없다', 점수: 0 }] },
+      { 문제: '1', 유형: '서술형', 배점: 2, 문항: '모양을 그리시오', 예시답안: '', 교사채점: true, 루브릭: [
+        { 평가요소: '모양', 수준: '상', 기준내용: '맞음', 점수: 2 }, { 평가요소: '모양', 수준: '하', 기준내용: '틀림', 점수: 0 }] } ],
+      피드백: [{ 문제: '1', 상: '훌륭', 중: '보통', 하: '노력' }, { 문제: '9', 상: '없는 문제' }],
       확인할점: ['1번 예시 답안은 PDF에 없어 새로 만든 초안'] };
     return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(d) }] } }] }) };
   }
@@ -203,11 +209,61 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
 
   // PDF로 평가 초안
   const dr = await call(su, 'adminDraftFromPdf', [{ name: 'a.pdf', mime: 'application/pdf', data: 'JVBERi0x' }]);
-  ok(dr.문항.length === 1 && dr.공개여부 === '비공개' && dr.문항[0].근거범위 === '지문만', 'PDF 초안');
-  ok(dr.확인할점.some(n => /배점/.test(n)) && dr.확인할점.length === 2, '배점 불일치 확인할점 추가 ' + JSON.stringify(dr.확인할점));
+  ok(dr.문항.length === 2 && dr.공개여부 === '비공개' && dr.문항[0].근거범위 === '지문만' && dr.교과명 === '국어', 'PDF 초안');
+  ok(dr.문항[0].문제 === '1' && dr.문항[0].채점유의사항 === '의미가 같으면 인정' && dr.문항[0].루브릭[0].수준예시 === '오답 예: 몰라요', 'PDF 초안 새 칸');
+  ok(dr.문항[1].교사채점 === '예' && dr.피드백.length === 1 && dr.피드백[0].중 === '보통', 'PDF 초안 교사채점·피드백');
+  ok(dr.확인할점.some(n => /배점/.test(n)) && dr.확인할점.some(n => /교사 직접 채점/.test(n)) && dr.확인할점.some(n => /피드백/.test(n)), '확인할점 ' + JSON.stringify(dr.확인할점));
   await throws(call(su, 'adminDraftFromPdf', []), /PDF 파일/, 'PDF 없음');
   await throws(call(t, 'adminDraftFromPdf', [{ data: 'x' }]), /관리자/, '담임은 불가');
   const evN = (await call(su, 'adminGetEvaluations')).list.length;
+
+  // 학기말 양식: 문제 묶음, 채점 유의사항, 교사 직접 채점, 상·중·하 피드백
+  const xi1 = { 문제: '1', 유형: '서술형', 배점: 3, 문항: '하린이의 기억이 맞는지 판단하고 이유를 쓰세요', 예시답안: '옳지 않다 12-8-1=3', 글자수제한: 300,
+    채점유의사항: '통분해도 정답', 루브릭: [
+    { 평가요소: '주장', 수준: '상', 기준내용: '옳지 않다', 점수: 1 }, { 평가요소: '주장', 수준: '하', 기준내용: '옳다', 점수: 0 },
+    { 평가요소: '근거', 수준: '상', 기준내용: '개수로 설명', 점수: 2 }, { 평가요소: '근거', 수준: '중', 기준내용: '막연', 점수: 1 }, { 평가요소: '근거', 수준: '하', 기준내용: '없음', 점수: 0 }] };
+  const xi2 = { 문제: '1', 유형: '서술형', 배점: 2, 문항: '2층 모양을 그리세요 SECRET-DRAW', 예시답안: '', 글자수제한: 300, 교사채점: '예', 루브릭: [
+    { 평가요소: '모양', 수준: '상', 기준내용: '정확', 점수: 2 }, { 평가요소: '모양', 수준: '하', 기준내용: '부정확', 점수: 0 }] };
+  const xfb = [{ 문제: '1', 상: '훌륭합니다', 중: '보통입니다', 하: '노력합시다', 상기준: 5, 중기준: 3 }];
+  await throws(call(su, 'adminSaveEvaluation', { 교과ID: subj, 평가명: '학기말', 대상학급: ['6-3'], 공개여부: '공개', 문항: [xi1, xi2],
+    피드백: [{ 문제: '1', 상: 'a', 상기준: 2, 중기준: 4 }] }), /점수 구간/, '피드백 구간 검사');
+  const xev = (await call(su, 'adminSaveEvaluation', { 교과ID: subj, 평가명: '학기말', 대상학급: ['6-3'], 공개여부: '공개', 문항: [xi1, xi2], 피드백: xfb })).평가ID;
+  const xget = await call(su, 'adminGetEvaluation', xev);
+  ok(xget.문항[1].교사채점 === '예' && xget.문항[0].문제 === '1' && xget.문항[0].채점유의사항 === '통분해도 정답' && xget.피드백[0].중기준 === 3, '새 칸 저장');
+  const xone = await call(s1, 'studentGetEvaluation', xev);
+  const [xq1, xq2] = xone.문항.map(q => q.문항ID);
+  await call(s1, 'studentSubmitAnswer', xev, { [xq1]: '옳지 않다. 12-8-1=3', [xq2]: '그림' });
+  await call(s3, 'studentSubmitAnswer', xev, { [xq1]: '옳다', [xq2]: '그림' });
+  let xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
+  ok(xa.문항[1].상태 === '교사채점대기' && xa.문항[0].상태 === '제출완료', '교사 채점 문항 상태');
+  GEMINI_CALLS = [];
+  await call(t, 'teacherRunClassBatch', xev);
+  const xp = GEMINI_CALLS.map(c => c.body).join('');
+  ok(GEMINI_CALLS.length === 1 && /채점 유의사항/.test(xp) && /통분해도 정답/.test(xp) && !/SECRET-DRAW/.test(xp), 'AI에 유의사항 보내고 그리기 문항은 안 보냄');
+  xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
+  ok(xa.문항[0].상태 === 'AI평가완료' && xa.문항[1].상태 === '교사채점대기', 'AI 채점 후 상태');
+  ok((await call(t, 'teacherGetSubmissions', xev)).rows.find(r => r.번호 === '1').상태 === 'AI평가완료', '학생 요약 상태');
+  ok((await call(t, 'teacherGetSubmissions', xev)).대기인원 === 0, '교사 채점 문항은 대기에 안 셈');
+  await throws(call(t, 'teacherReevaluateItem', xa.문항[1].답안ID), /직접 채점/, '그리기 문항 AI 재평가 막음');
+  ok(xa.피드백[0].확정 === false && xa.피드백[0].수준 === '', '확정 전 피드백 없음');
+  await call(t, 'teacherConfirmScore', xa.문항[0].답안ID, 2, false, '');
+  await call(t, 'teacherConfirmScore', xa.문항[1].답안ID, 2, false, '');
+  xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
+  ok(xa.피드백[0].점수 === 4 && xa.피드백[0].수준 === '중' && xa.피드백[0].피드백 === '보통입니다' && xa.피드백[0].이름 === '문제 1', '피드백 중 ' + JSON.stringify(xa.피드백));
+  const xpdf = await call(t, 'teacherExportPdf', xev, '1');
+  ok(/문제 1 피드백/.test(xpdf.html) && /보통입니다/.test(xpdf.html) && /선생님이 채점했습니다/.test(xpdf.html), '결과 PDF 피드백');
+  await call(t, 'teacherUnconfirmScore', xa.문항[1].답안ID);
+  xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
+  ok(xa.문항[1].상태 === '교사채점대기', '확정 취소하면 교사채점대기로');
+  // 교사 채점을 끄면 남은 답안은 AI 대기로
+  const xsave = Object.assign({}, xget, { 대상학급: ['6-3'], 문항: xget.문항.map(q => Object.assign({}, q, { 교사채점: '아니오', 예시답안: q.예시답안 || '3개' })) });
+  await call(su, 'adminSaveEvaluation', xsave);
+  ok((await call(t, 'teacherGetStudentAnswers', xev, '3')).문항[1].상태 === '제출완료', '교사 채점 끄면 제출완료로');
+  // 반 전체 올리기: 학생 찾기
+  const xr = await call(t, 'teacherReadAnswerFiles', xev, '', [{ name: '1.pdf', mime: 'application/pdf', data: 'JVBERi0x' }]);
+  ok(xr.학생 && xr.학생.번호 === '4' && xr.찾은방법 === '이름' && xr.적힌번호 === '2', '이름으로 학생 찾기 ' + JSON.stringify(xr.학생));
+  ok(xr.답안[xq1].includes('[판단]') && xr.확인할점.some(n => /적힌 번호/.test(n)), '옮겨 적기·번호 불일치 알림');
+  ok((await call(t, 'teacherGetProxyItems', xev)).문항.length === 2, '반 전체 올리기 문항');
 
   // 설정·진단
   const st = await call(su, 'adminGetSettings');

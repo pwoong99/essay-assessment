@@ -60,7 +60,7 @@ var READ_ONLY_FNS = {
   bootstrap: 1, getLoginOptions: 1, restoreSession: 1, healthCheck: 1,
   studentGetEvaluations: 1, studentGetEvaluation: 1,
   teacherGetStudents: 1, adminGetStudents: 1, teacherGetEvaluations: 1, teacherGetSubmissions: 1,
-  teacherGetStudentAnswers: 1, teacherDashboard: 1, teacherGetProxyForm: 1, teacherReadAnswerFiles: 1,
+  teacherGetStudentAnswers: 1, teacherDashboard: 1, teacherGetProxyForm: 1, teacherReadAnswerFiles: 1, teacherGetProxyItems: 1,
   adminGetTeachers: 1, adminGetSubjects: 1, adminGetEvaluations: 1,
   adminGetEvaluation: 1, adminGetSettings: 1, adminDiagnostics: 1, adminListModels: 1,
   adminGetAnswerOverview: 1, adminGetAiReview: 1
@@ -914,6 +914,7 @@ function statusBadge(st) {
   else if (st === '일부확정') cls = 'warn';
   else if (st === 'AI평가완료') cls = 'info';
   else if (st === 'AI평가실패') cls = 'bad';
+  else if (st === '교사채점대기') cls = 'warn';
   else if (st === '미제출') cls = '';
   else cls = 'warn';
   return '<span class="badge ' + cls + '">' + esc(st) + '</span>';
@@ -944,7 +945,11 @@ function tvPaintSubmissions(d) {
           '<div class="body prose small">' + esc(e.지문) + '</div></div>'
         : '') +
     '</div>' +
+    (TV.bulk && TV.bulk.evalId === evalId && bulkPending() ?
+      '<div class="notice info" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">읽어 둔 답안지 ' + bulkPending() + '명분이 아직 제출되지 않았습니다.' +
+      '<button class="primary sm" id="tvBulkResume">이어서 하기</button></div>' : '') +
     '<div class="card"><div class="card-head"><h2>제출 현황</h2><div class="spacer"></div>' +
+      '<button class="primary sm" id="tvBulk">반 전체 답안지 올리기</button>' +
       '<button class="sm" id="tvPdfAll">전체 결과 PDF 저장·인쇄</button>' +
       '<button class="danger sm" id="tvResetAll">우리 반 답안 초기화</button></div>' +
       '<div class="table-scroll"><table><thead><tr>' +
@@ -1029,6 +1034,11 @@ function tvPaintSubmissions(d) {
   Array.prototype.forEach.call(document.querySelectorAll('[data-proxy]'), function (el) {
     el.addEventListener('click', function () { tvProxy(evalId, el.getAttribute('data-proxy')); });
   });
+  on('tvBulk', 'click', function () {
+    if (TV.bulk && TV.bulk.evalId === evalId && bulkPending()) { tvBulkPaint(); return; }
+    tvBulkStart(evalId, d.rows);
+  });
+  on('tvBulkResume', 'click', function () { tvBulkPaint(); });
 }
 
 /* ----------------------------------------------------------
@@ -1149,6 +1159,413 @@ function tvPaintProxy(f) {
   });
 }
 
+/* ----------------------------------------------------------
+ * 반 전체 답안지 한 번에 올리기
+ *   스캔한 PDF(또는 사진 여러 장)를 통째로 올리고, 1명당 장 수로 나눈다.
+ *   학생마다 AI가 답안지의 번호·이름을 읽어 학생을 찾고 답을 옮겨 적는다.
+ *   선생님이 표에서 확인·수정한 뒤 한 번에 제출한다.
+ * -------------------------------------------------------- */
+var BULK_PARALLEL = 3;
+var BULK_MAX_B64 = 17.5 * 1024 * 1024;
+
+function bulkPending() {
+  var b = TV.bulk;
+  if (!b || !b.chunks) return 0;
+  return b.chunks.filter(function (c) { return c.status === '완료' && !c.sent; }).length;
+}
+
+function loadScriptOnce(src) {
+  window.__scripts = window.__scripts || {};
+  if (window.__scripts[src]) return window.__scripts[src];
+  window.__scripts[src] = new Promise(function (resolve, reject) {
+    var el = document.createElement('script');
+    el.src = src;
+    el.onload = resolve;
+    el.onerror = function () { delete window.__scripts[src]; reject(new Error('PDF 도구를 불러오지 못했습니다. 새로고침 후 다시 해 보세요.')); };
+    document.head.appendChild(el);
+  });
+  return window.__scripts[src];
+}
+
+function u8ToB64(u8) {
+  var out = '';
+  for (var i = 0; i < u8.length; i += 0x8000) out += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+
+function natCmp(a, b) { return String(a).localeCompare(String(b), 'ko', { numeric: true }); }
+
+function tvBulkStart(evalId, roster) {
+  busy(true);
+  call('teacherGetProxyItems', S.token, evalId)
+    .then(function (r) {
+      busy(false);
+      if (TV.bulk && TV.bulk.chunks) TV.bulk.chunks.forEach(function (c) { if (c.url) URL.revokeObjectURL(c.url); });
+      TV.bulk = { evalId: evalId, 평가: r.평가, items: r.문항, roster: roster, chunks: null, per: '', open: -1 };
+      tvBulkPaint();
+    })
+    .catch(function (e) { busy(false); toast(errMsg(e), true); });
+}
+
+function tvBulkPaint() {
+  var b = TV.bulk;
+  var html =
+    '<div class="card">' +
+      '<div class="card-head">' +
+        '<button class="ghost sm" id="bkBack">← 제출 현황</button>' +
+        '<div class="spacer"></div>' +
+        '<span class="badge">' + esc(b.평가.공개여부 || '비공개') + '</span>' +
+      '</div>' +
+      '<h2>반 전체 답안지 올리기</h2>' +
+      '<p class="card-sub mt">' + esc(b.평가.평가명) + ' · ' + esc(tvClass()) + '</p>';
+
+  if (!b.chunks) {
+    html +=
+      '<div class="panel mt"><header>1. 스캔한 답안지 고르기</header><div class="body">' +
+        '<input type="file" id="bkFiles" accept="application/pdf,.pdf,image/*" multiple>' +
+        '<div class="hint">반 전체를 스캔한 PDF 하나(여러 개면 파일 이름 순서로 이어 붙임) 또는 사진 여러 장(파일 이름 순서). ' +
+          'PDF와 사진을 섞지 마세요.</div>' +
+        '<div class="field mt" style="max-width:260px"><label>1명당 장 수 <span class="req">필수</span></label>' +
+          '<input type="number" id="bkPer" min="1" max="20" step="1" value="' + esc(b.per) + '" placeholder="예) 5"></div>' +
+        '<div class="hint">스캔한 순서대로 이 장 수만큼 끊어서 한 학생으로 봅니다. 학생마다 같은 장 수로 스캔해 주세요. ' +
+          '학생은 답안지 위쪽의 번호·이름으로 AI가 찾습니다.</div>' +
+        '<div class="mt"><button class="primary" id="bkSplit">나누기</button></div>' +
+      '</div></div>';
+  } else {
+    var done = b.chunks.filter(function (c) { return c.status === '완료'; }).length;
+    var sent = b.chunks.filter(function (c) { return c.sent; }).length;
+    html +=
+      '<div class="notice info mt">' + b.pages + '장을 ' + b.per + '장씩 나눠 <b>' + b.chunks.length + '명분</b>이 되었습니다.' +
+        (b.pages % b.per ? ' <b style="color:#9b2c2c">마지막 묶음은 ' + (b.pages % b.per) + '장뿐입니다. 장 수가 맞는지 확인하세요.</b>' : '') +
+        ' 반 학생은 ' + b.roster.length + '명입니다.' +
+      '</div>' +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center" class="mt">' +
+        '<button class="primary" id="bkRead">AI로 모두 읽기</button>' +
+        '<button class="primary" id="bkSend">확인한 답안 모두 제출</button>' +
+        '<button class="ghost sm" id="bkReset">처음부터 다시</button>' +
+        '<span class="small muted" id="bkProg">읽음 ' + done + ' / ' + b.chunks.length + ' · 제출 ' + sent + '</span>' +
+      '</div>' +
+      '<div class="table-scroll mt"><table><thead><tr>' +
+        '<th class="num">#</th><th>쪽</th><th>답안지에 적힌</th><th>학생</th><th>상태</th><th>확인할 점</th><th></th>' +
+      '</tr></thead><tbody id="bkRows"></tbody></table></div>';
+  }
+  html += '</div><div id="bkEdit"></div>';
+  tvBody(html);
+  window.scrollTo(0, 0);
+
+  on('bkBack', 'click', function () { dropViewCache(); tvSubmissions(b.evalId); });
+  if (!b.chunks) {
+    on('bkSplit', 'click', tvBulkSplit);
+  } else {
+    tvBulkRows();
+    on('bkRead', 'click', function () { tvBulkRead(false); });
+    on('bkSend', 'click', tvBulkSend);
+    on('bkReset', 'click', function () {
+      if (bulkPending() && !confirm('읽어 둔 답안이 제출되지 않고 지워집니다. 처음부터 다시 할까요?')) return;
+      b.chunks.forEach(function (c) { if (c.url) URL.revokeObjectURL(c.url); });
+      b.chunks = null; b.open = -1;
+      tvBulkPaint();
+    });
+    if (b.open >= 0) tvBulkEdit(b.open);
+  }
+}
+
+/** 파일을 1명당 장 수로 나눈다 */
+function tvBulkSplit() {
+  var b = TV.bulk;
+  var fs = Array.prototype.slice.call(($('bkFiles') && $('bkFiles').files) || []).sort(function (x, y) { return natCmp(x.name, y.name); });
+  var per = Math.round(Number(val('bkPer')));
+  b.per = val('bkPer');
+  if (!fs.length) { toast('스캔한 PDF나 사진을 골라 주세요.', true); return; }
+  if (!per || per < 1 || per > 20) { toast('1명당 장 수를 1~20 사이로 넣어 주세요.', true); return; }
+  var isPdf = function (f) { return f.type === 'application/pdf' || /\.pdf$/i.test(f.name); };
+  var pdfs = fs.filter(isPdf);
+  if (pdfs.length && pdfs.length !== fs.length) { toast('PDF와 사진을 섞지 말아 주세요.', true); return; }
+
+  busy(true);
+  toast('답안지를 나누는 중입니다…');
+  var job = pdfs.length ? bulkSplitPdf(pdfs, per) : bulkSplitImages(fs, per);
+  job.then(function (r) {
+    busy(false);
+    b.per = per; b.pages = r.pages;
+    b.chunks = r.chunks.map(function (c, i) {
+      var size = c.files.reduce(function (t, f) { return t + f.data.length; }, 0);
+      return { idx: i, from: c.from, to: c.to, files: c.files, url: c.url, size: size,
+               status: size > BULK_MAX_B64 ? '너무 큼' : '대기', 번호: '', answers: {}, notes: [], replace: false, sent: false };
+    });
+    if (r.chunks.length > b.roster.length) toast('나눈 묶음(' + r.chunks.length + ')이 반 학생 수(' + b.roster.length + ')보다 많습니다. 장 수를 확인하세요.', true);
+    tvBulkPaint();
+  }).catch(function (e) { busy(false); toast(errMsg(e), true); });
+}
+
+function bulkSplitPdf(files, per) {
+  return loadScriptOnce('/vendor/pdf-lib.min.js').then(function () {
+    var PDFLib = window.PDFLib;
+    return Promise.all(files.map(function (f) {
+      return f.arrayBuffer().then(function (buf) { return PDFLib.PDFDocument.load(buf, { ignoreEncryption: true }); })
+        .catch(function () { throw new Error('PDF를 열지 못했습니다: ' + f.name); });
+    })).then(function (docs) {
+      var pages = [];
+      docs.forEach(function (d) { d.getPageIndices().forEach(function (i) { pages.push({ doc: d, i: i }); }); });
+      var groups = [];
+      for (var k = 0; k < pages.length; k += per) groups.push(pages.slice(k, k + per));
+      var chain = Promise.resolve(), out = [];
+      groups.forEach(function (g, gi) {
+        chain = chain.then(function () {
+          return PDFLib.PDFDocument.create().then(function (nd) {
+            var seq = Promise.resolve();
+            g.forEach(function (pg) {
+              seq = seq.then(function () { return nd.copyPages(pg.doc, [pg.i]); }).then(function (cp) { nd.addPage(cp[0]); });
+            });
+            return seq.then(function () { return nd.save(); }).then(function (u8) {
+              out.push({
+                from: gi * per + 1, to: gi * per + g.length,
+                files: [{ name: (gi + 1) + '.pdf', mime: 'application/pdf', data: u8ToB64(u8) }],
+                url: URL.createObjectURL(new Blob([u8], { type: 'application/pdf' }))
+              });
+            });
+          });
+        });
+      });
+      return chain.then(function () { return { pages: pages.length, chunks: out }; });
+    });
+  });
+}
+
+function bulkSplitImages(files, per) {
+  return Promise.all(files.map(readAnswerFile)).then(function (imgs) {
+    var out = [];
+    for (var k = 0; k < imgs.length; k += per) {
+      var g = imgs.slice(k, k + per);
+      out.push({ from: k + 1, to: k + g.length, files: g, url: URL.createObjectURL(files[k]) });
+    }
+    return { pages: imgs.length, chunks: out };
+  });
+}
+
+/** 같은 학생으로 고른 묶음 */
+function bulkDupes() {
+  var cnt = {};
+  TV.bulk.chunks.forEach(function (c) { if (c.번호 && !c.skip) cnt[c.번호] = (cnt[c.번호] || 0) + 1; });
+  return cnt;
+}
+
+function bulkRosterRow(no) {
+  return TV.bulk.roster.filter(function (r) { return String(r.번호) === String(no); })[0] || null;
+}
+
+function tvBulkRows() {
+  var b = TV.bulk;
+  var tb = $('bkRows');
+  if (!tb) return;
+  var dup = bulkDupes();
+  tb.innerHTML = b.chunks.map(function (c, i) {
+    var opts = '<option value="">학생 고르기</option>' + b.roster.map(function (r) {
+      return '<option value="' + esc(r.번호) + '"' + (String(r.번호) === String(c.번호) ? ' selected' : '') + '>' +
+             esc(r.번호) + '번 ' + esc(r.이름) + (r.제출 ? ' (제출함)' : '') + '</option>';
+    }).join('') + '<option value="-"' + (c.skip ? ' selected' : '') + '>제출하지 않음</option>';
+    var rr = c.번호 ? bulkRosterRow(c.번호) : null;
+    var st;
+    if (c.sent) st = '<span class="badge ok">제출함</span>';
+    else if (c.status === '완료') st = '<span class="badge info">읽음</span>';
+    else if (c.status === '읽는 중') st = '<span class="badge warn">읽는 중…</span>';
+    else if (c.status === '실패' || c.status === '너무 큼') st = '<span class="badge bad">' + esc(c.status) + '</span>';
+    else st = '<span class="badge">대기</span>';
+    var warn = [];
+    if (c.번호 && !c.skip && dup[c.번호] > 1) warn.push('<span style="color:#9b2c2c">같은 학생이 ' + dup[c.번호] + '번 골라짐</span>');
+    if (rr && rr.제출 && !c.sent) warn.push('<label class="small" style="white-space:nowrap"><input type="checkbox" data-bkrep="' + i + '"' + (c.replace ? ' checked' : '') +
+      ' style="width:auto;vertical-align:-2px"> 이미 낸 답안 바꾸기</label>');
+    if (c.status === '실패') warn.push('<span class="small" style="color:#9b2c2c">' + esc(c.err || '') + '</span>');
+    if (c.status === '너무 큼') warn.push('<span class="small" style="color:#9b2c2c">13MB가 넘습니다. 스캔 해상도를 낮춰 주세요.</span>');
+    if (c.notes.length) warn.push('<span class="small">' + c.notes.length + '개</span>');
+    return '<tr' + (b.open === i ? ' style="background:var(--accent-soft)"' : '') + '>' +
+      '<td class="num">' + (i + 1) + '</td>' +
+      '<td class="nowrap small">' + (c.from === c.to ? c.from : c.from + '~' + c.to) + '쪽</td>' +
+      '<td class="small nowrap">' + (c.res ? esc((c.res.적힌번호 ? c.res.적힌번호 + '번 ' : '') + (c.res.적힌이름 || '')) || '<span class="muted">안 보임</span>' : '<span class="muted">-</span>') + '</td>' +
+      '<td><select data-bkno="' + i + '" style="min-width:140px"' + (c.sent ? ' disabled' : '') + '>' + opts + '</select></td>' +
+      '<td>' + st + '</td>' +
+      '<td>' + warn.join('<br>') + '</td>' +
+      '<td class="nowrap">' +
+        '<button class="ghost sm" data-bkview="' + i + '">답안지</button>' +
+        (c.status === '완료' && !c.sent ? '<button class="sm" data-bkedit="' + i + '">확인·고치기</button>' : '') +
+        ((c.status === '실패' || c.status === '대기') ? '<button class="ghost sm" data-bkone="' + i + '">읽기</button>' : '') +
+        (c.status === '완료' && !c.sent ? '<button class="ghost sm" data-bkone="' + i + '">다시 읽기</button>' : '') +
+      '</td></tr>';
+  }).join('');
+
+  var prog = $('bkProg');
+  if (prog) {
+    var done = b.chunks.filter(function (c) { return c.status === '완료'; }).length;
+    prog.textContent = '읽음 ' + done + ' / ' + b.chunks.length + ' · 제출 ' + b.chunks.filter(function (c) { return c.sent; }).length;
+  }
+
+  Array.prototype.forEach.call(tb.querySelectorAll('[data-bkno]'), function (el) {
+    el.addEventListener('change', function () {
+      var c = b.chunks[Number(el.getAttribute('data-bkno'))];
+      c.skip = el.value === '-';
+      c.번호 = c.skip ? '' : el.value;
+      c.replace = false;
+      tvBulkRows();
+      if (b.open === c.idx) tvBulkEdit(c.idx);
+    });
+  });
+  Array.prototype.forEach.call(tb.querySelectorAll('[data-bkrep]'), function (el) {
+    el.addEventListener('change', function () { b.chunks[Number(el.getAttribute('data-bkrep'))].replace = el.checked; });
+  });
+  Array.prototype.forEach.call(tb.querySelectorAll('[data-bkview]'), function (el) {
+    el.addEventListener('click', function () { window.open(b.chunks[Number(el.getAttribute('data-bkview'))].url, '_blank'); });
+  });
+  Array.prototype.forEach.call(tb.querySelectorAll('[data-bkedit]'), function (el) {
+    el.addEventListener('click', function () { tvBulkEdit(Number(el.getAttribute('data-bkedit'))); });
+  });
+  Array.prototype.forEach.call(tb.querySelectorAll('[data-bkone]'), function (el) {
+    el.addEventListener('click', function () { tvBulkRead(Number(el.getAttribute('data-bkone'))); });
+  });
+}
+
+/** AI로 읽기. only 가 숫자면 그 묶음만, 아니면 아직 안 읽은 것 모두 */
+function tvBulkRead(only) {
+  var b = TV.bulk;
+  var queue = b.chunks.filter(function (c) {
+    if (typeof only === 'number') return c.idx === only;
+    return (c.status === '대기' || c.status === '실패');
+  });
+  if (!queue.length) { toast(typeof only === 'number' ? '읽을 수 없는 묶음입니다.' : '새로 읽을 답안지가 없습니다.'); return; }
+  if (b.reading && typeof only !== 'number') { toast('이미 읽는 중입니다.'); return; }
+  b.reading = true;
+  window.onbeforeunload = function () { return '읽은 답안이 아직 제출되지 않았습니다.'; };
+  var next = function () {
+    var c = queue.shift();
+    if (!c) return Promise.resolve();
+    c.status = '읽는 중'; c.err = '';
+    tvBulkRows();
+    return call('teacherReadAnswerFiles', S.token, b.evalId, '', c.files)
+      .then(function (r) {
+        c.res = r;
+        c.answers = r.답안 || {};
+        c.notes = r.확인할점 || [];
+        if (!c.번호 && !c.skip && r.학생) c.번호 = String(r.학생.번호);
+        c.status = '완료';
+      })
+      .catch(function (e) { c.status = '실패'; c.err = errMsg(e).split('\n')[0]; })
+      .then(function () {
+        if (TV.bulk === b) { tvBulkRows(); if (b.open === c.idx) tvBulkEdit(c.idx); }
+        return next();
+      });
+  };
+  var workers = [];
+  for (var w = 0; w < Math.min(BULK_PARALLEL, queue.length); w++) workers.push(next());
+  Promise.all(workers).then(function () {
+    b.reading = false;
+    var fail = b.chunks.filter(function (c) { return c.status === '실패'; }).length;
+    toast(fail ? '다 읽었습니다. 실패한 ' + fail + '명분은 [읽기]를 다시 눌러 주세요.' : '다 읽었습니다. 학생과 확인할 점을 보고 제출하세요.', !!fail);
+  });
+}
+
+/** 한 학생 분량 확인·고치기 */
+function tvBulkEdit(i) {
+  var b = TV.bulk;
+  var c = b.chunks[i];
+  b.open = i;
+  var rr = c.번호 ? bulkRosterRow(c.번호) : null;
+  var html = '<div class="card" id="bkEditCard">' +
+    '<div class="card-head"><h2>#' + (i + 1) + ' — ' + (rr ? esc(rr.번호) + '번 ' + esc(rr.이름) : '학생을 고르세요') + '</h2>' +
+      '<div class="spacer"></div>' +
+      '<button class="ghost sm" id="bkView">답안지 열기</button>' +
+      (i > 0 ? '<button class="ghost sm" id="bkPrev">← 이전</button>' : '') +
+      (i < b.chunks.length - 1 ? '<button class="ghost sm" id="bkNext">다음 →</button>' : '') +
+      '<button class="ghost sm" id="bkClose">닫기</button>' +
+    '</div>' +
+    (c.notes.length
+      ? '<div class="notice warn"><b>확인할 점</b><ul style="margin:6px 0 0 18px">' +
+        c.notes.map(function (n) { return '<li>' + esc(n) + '</li>'; }).join('') + '</ul></div>'
+      : '<div class="notice info">AI가 따로 짚은 점은 없습니다. 답안지와 한 번 비교해 보세요.</div>') +
+    '<p class="card-sub">고친 내용은 바로 반영됩니다. 맞춤법은 학생이 쓴 그대로 둡니다. 빈 문항은 "(답안 없음)"으로 제출됩니다.</p>';
+  b.items.forEach(function (q) {
+    var t = c.answers[q.문항ID] || '';
+    html += '<div class="field mt"><label>' + esc(q.순서) + '번' + (q.문제 ? ' <span class="muted small">(문제 ' + esc(q.문제) + ')</span>' : '') +
+      ' <span class="muted small">' + esc(q.배점) + '점' + (q.교사채점 === '예' ? ' · 교사 직접 채점' : '') + '</span></label>' +
+      '<div class="small muted" style="margin-bottom:6px;white-space:pre-wrap">' + esc(String(q.문항 || '').slice(0, 200)) + '</div>' +
+      '<textarea data-bkq="' + esc(q.문항ID) + '" style="min-height:90px">' + esc(t) + '</textarea></div>';
+  });
+  html += '</div>';
+  $('bkEdit').innerHTML = html;
+  Array.prototype.forEach.call(document.querySelectorAll('[data-bkq]'), function (el) {
+    el.addEventListener('input', function () { c.answers[el.getAttribute('data-bkq')] = el.value; });
+  });
+  on('bkView', 'click', function () { window.open(c.url, '_blank'); });
+  on('bkClose', 'click', function () { b.open = -1; $('bkEdit').innerHTML = ''; tvBulkRows(); });
+  on('bkPrev', 'click', function () { tvBulkEdit(i - 1); tvBulkRows(); });
+  on('bkNext', 'click', function () { tvBulkEdit(i + 1); tvBulkRows(); });
+  tvBulkRows();
+  var card = $('bkEditCard');
+  if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+/** 확인한 답안 모두 제출 */
+function tvBulkSend() {
+  var b = TV.bulk;
+  var dup = bulkDupes();
+  var ready = [], skip = { 안읽음: 0, 학생없음: 0, 중복: 0, 이미제출: 0, 빈답안: 0 };
+  b.chunks.forEach(function (c) {
+    if (c.sent || c.skip) return;
+    if (c.status !== '완료') { skip.안읽음++; return; }
+    if (!c.번호) { skip.학생없음++; return; }
+    if (dup[c.번호] > 1) { skip.중복++; return; }
+    var rr = bulkRosterRow(c.번호);
+    if (rr && rr.제출 && !c.replace) { skip.이미제출++; return; }
+    var any = b.items.some(function (q) { return String(c.answers[q.문항ID] || '').trim(); });
+    if (!any) { skip.빈답안++; return; }
+    ready.push(c);
+  });
+  var why = [];
+  if (skip.안읽음) why.push('아직 안 읽음 ' + skip.안읽음 + '명');
+  if (skip.학생없음) why.push('학생을 안 고름 ' + skip.학생없음 + '명');
+  if (skip.중복) why.push('같은 학생이 겹침 ' + skip.중복 + '명');
+  if (skip.이미제출) why.push('이미 제출함(바꾸기 체크 안 함) ' + skip.이미제출 + '명');
+  if (skip.빈답안) why.push('옮긴 답이 없음 ' + skip.빈답안 + '명');
+  if (!ready.length) {
+    modal('제출할 답안이 없습니다', '<p class="small">' + (why.length ? esc(why.join(' · ')) : '모두 제출했습니다.') + '</p>',
+      [{ label: '확인', kind: 'primary', onClick: closeModal }]);
+    return;
+  }
+  var replacing = ready.filter(function (c) { return c.replace; }).length;
+  modal(ready.length + '명의 답안을 제출할까요?',
+    '<p class="small">학생 이름으로 제출되고, 학생이 직접 낸 답안과 똑같이 채점됩니다.</p>' +
+    (replacing ? '<div class="notice bad mt">이미 낸 답안을 바꾸는 학생 ' + replacing + '명은 기존 답안과 채점 결과(확정 점수 포함)가 지워집니다.</div>' : '') +
+    (why.length ? '<p class="small mt muted">제출하지 않는 묶음: ' + esc(why.join(' · ')) + '</p>' : ''),
+    [{ label: '취소', onClick: closeModal },
+     { label: '제출', kind: 'primary', onClick: function () {
+       closeModal();
+       busy(true);
+       var ok = 0, fail = [];
+       var chain = Promise.resolve();
+       ready.forEach(function (c) {
+         chain = chain.then(function () {
+           var map = {};
+           b.items.forEach(function (q) { map[q.문항ID] = String(c.answers[q.문항ID] || '').trim(); });
+           return call('teacherSubmitForStudent', S.token, b.evalId, c.번호, map, !!c.replace)
+             .then(function () {
+               c.sent = true; ok++;
+               var rr = bulkRosterRow(c.번호); if (rr) rr.제출 = true;
+             })
+             .catch(function (e) { fail.push(c.번호 + '번: ' + errMsg(e).split('\n')[0]); });
+         });
+       });
+       chain.then(function () {
+         busy(false);
+         if (!bulkPending()) window.onbeforeunload = null;
+         tvBulkRows();
+         if (fail.length) {
+           modal(ok + '명 제출, ' + fail.length + '명 실패', '<div class="notice bad" style="white-space:pre-wrap">' + esc(fail.join('\n')) + '</div>',
+             [{ label: '확인', kind: 'primary', onClick: closeModal }]);
+         } else {
+           toast(ok + '명의 답안을 제출했습니다. 제출 현황에서 [우리 반 일괄 채점]을 누르세요.');
+         }
+       });
+     } }]);
+}
+
 /** 답안지 파일 → base64. 사진은 긴 변 2000px JPEG로 줄여 보낸다 */
 function readAnswerFile(file) {
   var isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
@@ -1252,6 +1669,19 @@ function tvPaintAnswer(d) {
       '</div>' +
     '</div>';
 
+  var fbs = (d.피드백 || []).filter(function (g) { return g.피드백있음 || d.피드백.length > 1; });
+  if (fbs.length) {
+    html += '<div class="card"><div class="card-head"><h2>문제별 결과</h2><div class="spacer"></div>' +
+      '<span class="small muted">문제의 모든 문항을 확정하면 수준과 피드백이 정해집니다.</span></div>' +
+      '<div class="table-scroll"><table><thead><tr><th>문제</th><th>문항</th><th class="num">점수</th><th>수준</th><th>피드백 (학생 결과 PDF에 들어감)</th></tr></thead><tbody>' +
+      fbs.map(function (g) {
+        return '<tr><td class="nowrap">' + esc(g.이름) + '</td><td class="nowrap">' + esc(g.문항순서.join('·')) + '번</td>' +
+          '<td class="num nowrap">' + (g.확정 ? esc(g.점수) : '-') + ' / ' + esc(g.만점) + '</td>' +
+          '<td>' + (g.수준 ? '<span class="badge info">' + esc(g.수준) + '</span>' : '<span class="muted small">' + (g.확정 ? '문구 없음' : '확정 전') + '</span>') + '</td>' +
+          '<td class="small">' + (g.피드백 ? esc(g.피드백) : '') + '</td></tr>';
+      }).join('') + '</tbody></table></div></div>';
+  }
+
   if (String(d.평가.지문 || '').trim()) {
     html +=
       '<div class="card"><div class="panel">' +
@@ -1277,7 +1707,11 @@ function tvPaintAnswer(d) {
     }
 
     var aiBody;
-    if (q.상태 === 'AI평가실패') {
+    var teacherItem = q.교사채점 === '예';
+    if (teacherItem) {
+      aiBody = '<div class="notice warn">선생님이 직접 채점하는 문항입니다. AI는 채점하지 않습니다. ' +
+               '답안지를 보고 아래에 점수를 넣어 확정하세요.</div>';
+    } else if (q.상태 === 'AI평가실패') {
       aiBody = '<div class="notice bad" style="white-space:pre-wrap">' +
                esc(q.AI평가내용 || 'AI 평가에 실패했습니다.') + '</div>' +
                '<div class="hint">위는 마지막으로 시도했을 때 남은 기록입니다.</div>';
@@ -1293,7 +1727,9 @@ function tvPaintAnswer(d) {
       '<div class="card">' +
         '<div class="card-head">' +
           '<span class="badge info">' + esc(q.순서) + '번</span>' +
+          (q.문제 ? '<span class="badge">문제 ' + esc(q.문제) + '</span>' : '') +
           '<span class="badge">' + esc(q.유형) + ' · ' + esc(q.배점) + '점</span>' +
+          (teacherItem ? '<span class="badge warn">교사 직접 채점</span>' : '') +
           '<div class="spacer"></div>' +
           statusBadge(q.상태) +
         '</div>' +
@@ -1309,6 +1745,9 @@ function tvPaintAnswer(d) {
               '<div class="body prose small' + (q.예시답안 ? '' : ' muted') + '">' +
                 esc(q.예시답안 || '등록된 예시 답안이 없습니다.') + '</div></div>' +
             '<div class="panel mt"><header>루브릭</header><div class="body">' + rubricHtml + '</div></div>' +
+            (String(q.채점유의사항 || '').trim()
+              ? '<div class="panel mt"><header>채점 유의사항</header><div class="body prose small">' + esc(q.채점유의사항) + '</div></div>'
+              : '') +
           '</div>' +
 
           '<div>' +
@@ -1316,7 +1755,7 @@ function tvPaintAnswer(d) {
               '<header>AI 평가' +
                 (q.AI모델 ? ' <span class="badge" style="font-weight:500">' + esc(q.AI모델) + '</span>' : '') +
                 '<div class="spacer"></div>' +
-                '<button class="ghost sm" data-re="' + esc(q.답안ID) + '">이 문항만 재평가</button>' +
+                (teacherItem ? '' : '<button class="ghost sm" data-re="' + esc(q.답안ID) + '">이 문항만 재평가</button>') +
               '</header>' +
               '<div class="body">' +
                 (q.AI요소별점수 ? '<div class="small muted mb">' + esc(q.AI요소별점수) + '</div>' : '') +
@@ -1967,6 +2406,8 @@ function aiReviewText(d) {
     L.push('문항: ' + q.문항);
     L.push('예시 답안: ' + q.예시답안);
     if (q.인정표현) L.push('함께 인정하는 표현: ' + q.인정표현);
+    if (q.채점유의사항) L.push('채점 유의사항: ' + q.채점유의사항);
+    if (q.교사채점 === '예') L.push('교사 직접 채점 문항 (AI 채점 안 함)');
     if (q.근거범위) L.push('근거 인정 범위: ' + q.근거범위);
     L.push('맞춤법 반영: ' + q.맞춤법반영);
     L.push('루브릭:');
@@ -2152,6 +2593,7 @@ function blankItem() {
   return {
     문항ID: '', 유형: '서술형', 배점: 10, 문항지문: '', 문항: '', 예시답안: '',
     글자수제한: DEFAULT_ITEM_LIMIT, 인정표현: '', 맞춤법반영: '아니오', 근거범위: '',
+    채점유의사항: '', 교사채점: '아니오', 문제: '',
     루브릭: blankLevels('')
   };
 }
@@ -2211,6 +2653,9 @@ function avEvalForm(evalId, draft) {
         인정표현: q.인정표현 || '',
         맞춤법반영: q.맞춤법반영 === '예' ? '예' : '아니오',
         근거범위: q.근거범위 || '',
+        채점유의사항: q.채점유의사항 || '',
+        교사채점: q.교사채점 === '예' ? '예' : '아니오',
+        문제: q.문제 || '',
         루브릭: (q.루브릭 && q.루브릭.length)
           ? q.루브릭.map(function (r) {
               return { 평가요소: r.평가요소, 수준: r.수준, 기준내용: r.기준내용, 점수: r.점수, 수준예시: r.수준예시 || '' };
@@ -2218,12 +2663,15 @@ function avEvalForm(evalId, draft) {
           : blankLevels('')
       };
     }) : [blankItem()];
+    AV.feedback = {};
+    ((e && e.피드백) || []).forEach(function (f) { if (f && f.문제) AV.feedback[f.문제] = f; });
 
     var targets = (e && e.대상학급 && e.대상학급 !== '전체') ? e.대상학급.split(',') : null;
 
     var subjOpt = '<option value="">교과 선택</option>';
     AV.subjects.forEach(function (s) {
-      subjOpt += '<option value="' + esc(s.교과ID) + '"' + (e && e.교과ID === s.교과ID ? ' selected' : '') + '>' + esc(s.교과명) + '</option>';
+      var pickIt = e && (e.교과ID === s.교과ID || (!e.교과ID && e.교과명 && String(s.교과명).replace(/\s/g, '') === String(e.교과명).replace(/\s/g, '')));
+      subjOpt += '<option value="' + esc(s.교과ID) + '"' + (pickIt ? ' selected' : '') + '>' + esc(s.교과명) + '</option>';
     });
 
     var clsBoxes = AV.classes.map(function (c) {
@@ -2303,7 +2751,9 @@ function avEvalForm(evalId, draft) {
 
       '<div class="card center">' +
         '<button class="primary" id="avAddItem">+ 문항 추가</button>' +
-      '</div>'
+      '</div>' +
+
+      '<div id="avFb"></div>'
     );
 
     avPaintPassageMode();
@@ -2419,7 +2869,7 @@ function avPaintItems() {
         '<td><input type="text" class="rb-lv" data-i="' + i + '" data-j="' + j + '" value="' + esc(r.수준) + '" placeholder="상"></td>' +
         '<td><input type="text" class="rb-ct" data-i="' + i + '" data-j="' + j + '" value="' + esc(r.기준내용) + '" placeholder="예) 글쓴이의 주장을 한 문장으로 썼다"></td>' +
         '<td><input type="number" class="rb-sc" data-i="' + i + '" data-j="' + j + '" value="' + esc(r.점수) + '" min="0" step="0.5"></td>' +
-        '<td><input type="text" class="rb-ex" data-i="' + i + '" data-j="' + j + '" value="' + esc(r.수준예시 || '') + '" placeholder="(선택)"></td>' +
+        '<td><input type="text" class="rb-ex" data-i="' + i + '" data-j="' + j + '" value="' + esc(r.수준예시 || '') + '" placeholder="(선택) 이 수준의 답 예·예상 오답"></td>' +
         '<td><button class="ghost sm" data-rbdel="' + i + ':' + j + '">✕</button></td>' +
       '</tr>';
     }).join('');
@@ -2442,15 +2892,25 @@ function avPaintItems() {
           '<input type="number" class="q-max" data-i="' + i + '" min="1" step="1" value="' + esc(q.배점) + '"></div>' +
         '<div class="field"><label>글자 수 상한 <span class="req">필수</span></label>' +
           '<input type="number" class="q-lim" data-i="' + i + '" min="20" step="10" value="' + esc(q.글자수제한) + '"></div>' +
+        '<div class="field"><label>문제 번호 <span class="opt">선택</span></label>' +
+          '<input type="text" class="q-group" data-i="' + i + '" maxlength="20" value="' + esc(q.문제 || '') + '" placeholder="예) 1">' +
+          '<div class="hint">문제 1의 (1)(2)처럼 같은 번호를 넣으면 한 문제로 묶입니다.</div></div>' +
       '</div>' +
+      '<label class="check"><input type="checkbox" class="q-teacher" data-i="' + i + '"' + (q.교사채점 === '예' ? ' checked' : '') + '> ' +
+        '<b>교사가 직접 채점</b> <span class="muted small">— 그림 그리기·표시하기처럼 AI가 채점할 수 없는 문항. AI 채점에서 빠지고, 선생님이 점수를 넣어 확정합니다.</span></label>' +
 
       '<div class="field"><label>문항 <span class="req">필수</span></label>' +
         '<textarea class="q-text" data-i="' + i + '" style="min-height:90px" ' +
           'placeholder="학생에게 보여 줄 문항을 그대로 적으세요.">' + esc(q.문항) + '</textarea></div>' +
 
-      '<div class="field"><label>예시 답안 <span class="req">필수</span></label>' +
+      '<div class="field"><label>예시 답안 ' + (q.교사채점 === '예' ? '<span class="opt">선택</span>' : '<span class="req">필수</span>') + '</label>' +
         '<textarea class="q-model" data-i="' + i + '" style="min-height:80px" ' +
           'placeholder="핵심만 짧게. AI가 채점 기준으로 삼습니다. 학생에게는 보이지 않습니다.">' + esc(q.예시답안) + '</textarea></div>' +
+
+      '<div class="field"><label>채점 유의사항 <span class="opt">선택</span></label>' +
+        '<textarea class="q-note" data-i="' + i + '" style="min-height:60px" ' +
+          'placeholder="예) 통분해서 계산해도 정답 / 식만 있어도 바르면 정답 / ①과 ②를 따로 채점해 합산 / \'역수\'라는 말을 써도 조건을 채우면 인정">' + esc(q.채점유의사항 || '') + '</textarea>' +
+        '<div class="hint">채점표의 "평가 시 유의 사항"을 옮기세요. AI가 반드시 따르는 규칙으로 받습니다. 학생에게는 보이지 않습니다.</div></div>' +
 
       '<div class="divider"></div>' +
       '<div class="card-head"><h2 style="font-size:15px">루브릭</h2><span class="req">필수</span><div class="spacer"></div>' +
@@ -2459,7 +2919,7 @@ function avPaintItems() {
         '요소별 최고점을 더한 값이 배점과 같아야 합니다.</div>' +
       '<div class="table-scroll"><table><thead><tr>' +
         '<th style="min-width:110px">평가요소</th><th style="width:70px">수준</th><th style="min-width:200px">기준 문장</th>' +
-        '<th class="num" style="width:72px">점수</th><th style="min-width:130px">수준 예시 (선택)</th><th style="width:40px"></th>' +
+        '<th class="num" style="width:72px">점수</th><th style="min-width:150px">수준 예시·예상 오답 (선택)</th><th style="width:40px"></th>' +
       '</tr></thead><tbody>' + rubricRows + '</tbody></table></div>' +
       '<div class="btn-row mt">' +
         '<button class="sm" data-eladd="' + i + '">+ 평가요소 추가 (상·중·하)</button>' +
@@ -2489,10 +2949,18 @@ function avPaintItems() {
   }).join('');
 
   avRefreshSums();
+  avPaintFeedback();
 
   // 배점이나 점수가 바뀔 때마다 합계 확인
   Array.prototype.forEach.call(box.querySelectorAll('.q-max, .rb-sc, .rb-el, .rb-lv'), function (el) {
     el.addEventListener('input', function () { avCollectItems(); avRefreshSums(); });
+  });
+  // 문제 묶음이나 배점이 바뀌면 피드백 칸을 다시 그린다
+  Array.prototype.forEach.call(box.querySelectorAll('.q-group, .q-max'), function (el) {
+    el.addEventListener('change', function () { avCollectItems(); avPaintFeedback(); });
+  });
+  Array.prototype.forEach.call(box.querySelectorAll('.q-teacher'), function (el) {
+    el.addEventListener('change', function () { avCollectItems(); avPaintItems(); });
   });
 
   Array.prototype.forEach.call(box.querySelectorAll('[data-qdel]'), function (el) {
@@ -2566,6 +3034,12 @@ function avCollectItems() {
   pick('.q-model', '예시답안');
   pick('.q-ok', '인정표현');
   pick('.q-evi', '근거범위');
+  pick('.q-note', '채점유의사항');
+  pick('.q-group', '문제');
+  Array.prototype.forEach.call(box.querySelectorAll('.q-teacher'), function (el) {
+    var i = Number(el.getAttribute('data-i'));
+    if (AV.items[i]) AV.items[i].교사채점 = el.checked ? '예' : '아니오';
+  });
   Array.prototype.forEach.call(box.querySelectorAll('.q-spell'), function (el) {
     var i = Number(el.getAttribute('data-i'));
     if (AV.items[i]) AV.items[i].맞춤법반영 = el.checked ? '예' : '아니오';
@@ -2597,7 +3071,7 @@ function avCheckItems() {
   AV.items.forEach(function (q, i) {
     var no = (i + 1) + '번 문항';
     if (!String(q.문항 || '').trim()) errors.push(no + ': 문항 내용이 비어 있습니다.');
-    if (!String(q.예시답안 || '').trim()) errors.push(no + ': 예시 답안이 비어 있습니다.');
+    if (q.교사채점 !== '예' && !String(q.예시답안 || '').trim()) errors.push(no + ': 예시 답안이 비어 있습니다.');
     var lim = Number(q.글자수제한);
     if (!lim || lim < 20) errors.push(no + ': 글자 수 상한을 20자 이상으로 입력하세요.');
     if (q.근거범위 === '지문만') {
@@ -2636,6 +3110,92 @@ function avCheckItems() {
     });
   });
   return { errors: errors, warnings: warnings };
+}
+
+/* ---------- 문제별 상·중·하 피드백 ---------- */
+
+/** 문항 순서대로 문제 묶음 [{key, label, nos, max}] — 서버의 groupsOf_ 와 같은 규칙 */
+function avGroups() {
+  var map = {}, order = [];
+  AV.items.forEach(function (q, i) {
+    var g = String(q.문제 || '').trim();
+    var k = g || ('#' + (i + 1));
+    if (!map[k]) { map[k] = { key: k, label: g ? '문제 ' + g : (i + 1) + '번 문항', nos: [], max: 0 }; order.push(k); }
+    map[k].nos.push(i + 1);
+    map[k].max += Number(q.배점) || 0;
+  });
+  return order.map(function (k) { map[k].max = Math.round(map[k].max * 100) / 100; return map[k]; });
+}
+
+function avCollectFeedback() {
+  var box = $('avFb');
+  if (!box || !AV.feedback) return;
+  Array.prototype.forEach.call(box.querySelectorAll('[data-fbk]'), function (el) {
+    var k = el.getAttribute('data-fbk'), f = el.getAttribute('data-fbf');
+    if (!AV.feedback[k]) AV.feedback[k] = { 문제: k };
+    AV.feedback[k][f] = el.value;
+  });
+}
+
+function avFeedbackList() {
+  avCollectFeedback();
+  return avGroups().map(function (g) {
+    var f = AV.feedback[g.key] || {};
+    return { 문제: g.key, 상기준: f.상기준 === undefined ? '' : f.상기준, 중기준: f.중기준 === undefined ? '' : f.중기준,
+             상: f.상 || '', 중: f.중 || '', 하: f.하 || '' };
+  }).filter(function (f) { return String(f.상 + f.중 + f.하).trim(); });
+}
+
+function avFbRangeText(g, f) {
+  var hi = (f.상기준 === '' || f.상기준 == null) ? g.max : Number(f.상기준);
+  var mid = (f.중기준 === '' || f.중기준 == null) ? Math.ceil(g.max / 2) : Number(f.중기준);
+  if (isNaN(hi) || isNaN(mid) || mid > hi || hi > g.max) return '<span style="color:#9b2c2c">점수 구간을 확인하세요 (0 ≤ 중 ≤ 상 ≤ ' + g.max + ')</span>';
+  var r = function (a, b) { return a === b ? a + '점' : a + '~' + b + '점'; };
+  return '상 ' + r(hi, g.max) + ' · 중 ' + (mid <= hi - 1 ? r(mid, Math.max(mid, hi - 1)) : '없음') +
+         ' · 하 ' + (mid > 0 ? r(0, mid - 1) : '없음');
+}
+
+function avPaintFeedback() {
+  var box = $('avFb');
+  if (!box) return;
+  avCollectFeedback();
+  if (!AV.feedback) AV.feedback = {};
+  var groups = avGroups();
+  var html = '<div class="card">' +
+    '<div class="card-head"><h2>문제별 피드백</h2><span class="opt">선택</span></div>' +
+    '<div class="card-sub">확정 점수의 합에 따라 상·중·하 문구가 <b>학생 결과 PDF</b>에 들어갑니다. 문제의 모든 문항을 확정해야 나옵니다. ' +
+      '문구를 비워 두면 그 문제는 피드백 없이 점수만 나옵니다.</div>';
+  groups.forEach(function (g) {
+    var f = AV.feedback[g.key] || {};
+    var k = esc(g.key);
+    var num = function (fld, ph) {
+      return '<input type="number" data-fbk="' + k + '" data-fbf="' + fld + '" min="0" max="' + g.max + '" step="0.5" ' +
+             'value="' + esc(f[fld] === undefined || f[fld] === null ? '' : f[fld]) + '" placeholder="' + ph + '" style="width:90px">';
+    };
+    var txt = function (lv) {
+      return '<div class="field"><label>' + lv + '</label><textarea data-fbk="' + k + '" data-fbf="' + lv + '" style="min-height:64px">' +
+             esc(f[lv] || '') + '</textarea></div>';
+    };
+    html += '<div class="panel mt"><header>' + esc(g.label) +
+        ' <span class="muted small" style="font-weight:500">(' + g.nos.join('·') + '번 문항 · ' + g.max + '점)</span></header><div class="body">' +
+      '<div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:8px">' +
+        '<span class="small">상: ' + num('상기준', g.max) + '점 이상</span>' +
+        '<span class="small">중: ' + num('중기준', Math.ceil(g.max / 2)) + '점 이상</span>' +
+        '<span class="small" id="fbr-' + k + '">' + avFbRangeText(g, f) + '</span>' +
+      '</div>' + txt('상') + txt('중') + txt('하') +
+    '</div></div>';
+  });
+  html += '</div>';
+  box.innerHTML = html;
+  Array.prototype.forEach.call(box.querySelectorAll('input[data-fbk]'), function (el) {
+    el.addEventListener('input', function () {
+      avCollectFeedback();
+      var k = el.getAttribute('data-fbk');
+      var g = groups.filter(function (x) { return x.key === k; })[0];
+      var span = document.getElementById('fbr-' + k);
+      if (g && span) span.innerHTML = avFbRangeText(g, AV.feedback[k] || {});
+    });
+  });
 }
 
 function avSaveEvaluation() {
@@ -2679,6 +3239,9 @@ function avDoSave(targets) {
       인정표현: q.인정표현,
       맞춤법반영: q.맞춤법반영,
       근거범위: q.근거범위 || '',
+      채점유의사항: q.채점유의사항 || '',
+      교사채점: q.교사채점 === '예' ? '예' : '아니오',
+      문제: String(q.문제 || '').trim(),
       루브릭: (q.루브릭 || []).filter(function (r) {
         return String(r.평가요소).trim() && String(r.수준).trim();
       })
@@ -2695,7 +3258,8 @@ function avDoSave(targets) {
     AI지문요약: val('avPassSum'),
     대상학급: targets,
     공개여부: val('avOpenVal'),
-    문항: items
+    문항: items,
+    피드백: avFeedbackList()
   };
 
   busy(true);

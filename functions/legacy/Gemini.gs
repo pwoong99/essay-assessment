@@ -89,6 +89,8 @@ function buildFixedPart_(evalRow, items, withSummary) {
     lines.push('[예시 답안] ' + (String(q['예시답안'] || '').trim() || '(없음)'));
     var ok = String(q['인정표현'] || '').trim();
     if (ok) lines.push('[함께 인정하는 표현] ' + ok);
+    var note = String(q['채점유의사항'] || '').trim();
+    if (note) lines.push('[채점 유의사항 — 반드시 따를 것] ' + note);
     lines.push('[맞춤법·띄어쓰기] ' + (q['맞춤법반영'] === '예' ? '루브릭에 따라 반영' : '반영하지 않음 (감점 금지)'));
     if (q['근거범위'] === EVIDENCE_PASSAGE_ONLY) {
       lines.push('[근거 인정 범위] 위 학습 자료(지문, 교사 정리, 이 문항의 자료)에 나온 내용만 근거로 인정합니다. 표현이 달라도 같은 사실이면 인정하고, 자료에 없는 내용은 그럴듯해도 근거로 보지 않습니다.');
