@@ -13,7 +13,15 @@ let GEMINI_CALLS = [];
 global.fetch = async (url, opt) => {
   GEMINI_CALLS.push({ url, body: opt.body });
   if (/models\?/.test(url)) return { status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] }] }) };
-  const prompt = JSON.parse(opt.body).contents[0].parts[0].text;
+  const parts = JSON.parse(opt.body).contents[0].parts;
+  if (parts[0].inline_data) {
+    const d = { 평가명: '3단원 주장', 지문: '', AI지문요약: '', 문항: [
+      { 유형: '서술형', 배점: 5, 문항: '주장을 쓰시오', 예시답안: '줄이자', 근거범위: '지문만', 루브릭: [
+        { 평가요소: '주장', 수준: '상', 기준내용: '썼다', 점수: 3 }, { 평가요소: '주장', 수준: '하', 기준내용: '없다', 점수: 0 }] } ],
+      확인할점: ['1번 예시 답안은 PDF에 없어 새로 만든 초안'] };
+    return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(d) }] } }] }) };
+  }
+  const prompt = parts[0].text;
   const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
   const out = labels.length
     ? { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 9, 근거: '"줄이자"라고 써서 주장 조건을 채웠습니다.' }, { 평가요소: '근거', 판정수준: '중', 점수: 2, 근거: '하나만 썼습니다.' }], 총평: '좋아요' }] })) }
@@ -156,6 +164,14 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   const imp2 = await call(su, 'importLegacy', legacy);
   ok(imp2.report.학생 === 0 && imp2.report.교사.length === 0, '두 번 가져와도 계정 중복 없음 ' + JSON.stringify(imp2.report));
   await throws(call(t, 'importLegacy', legacy), /최고관리자|관리자/, '담임은 가져오기 불가');
+
+  // PDF로 평가 초안
+  const dr = await call(su, 'adminDraftFromPdf', [{ name: 'a.pdf', mime: 'application/pdf', data: 'JVBERi0x' }]);
+  ok(dr.문항.length === 1 && dr.공개여부 === '비공개' && dr.문항[0].근거범위 === '지문만', 'PDF 초안');
+  ok(dr.확인할점.some(n => /배점/.test(n)) && dr.확인할점.length === 2, '배점 불일치 확인할점 추가 ' + JSON.stringify(dr.확인할점));
+  await throws(call(su, 'adminDraftFromPdf', []), /PDF 파일/, 'PDF 없음');
+  await throws(call(t, 'adminDraftFromPdf', [{ data: 'x' }]), /관리자/, '담임은 불가');
+  const evN = (await call(su, 'adminGetEvaluations')).list.length;
 
   // 설정·진단
   const st = await call(su, 'adminGetSettings');

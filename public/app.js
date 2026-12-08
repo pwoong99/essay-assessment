@@ -1619,6 +1619,7 @@ function avPaintEvalList(d) {
   var html =
     '<div class="card">' +
       '<div class="card-head"><h2>평가 문항</h2><div class="spacer"></div>' +
+        '<button class="sm" id="avPdf">PDF로 만들기</button>' +
         '<button class="primary sm" id="avNew">+ 새 평가 등록</button></div>';
 
   if (!d.subjects.length) {
@@ -1656,6 +1657,7 @@ function avPaintEvalList(d) {
   avBody(html);
 
   on('avNew', 'click', function () { avEvalForm(null); });
+  on('avPdf', 'click', avPdfDraft);
 
   Array.prototype.forEach.call(document.querySelectorAll('[data-ans]'), function (el) {
     el.addEventListener('click', function () { avAnswers(el.getAttribute('data-ans'), ''); });
@@ -1964,7 +1966,51 @@ function blankItem() {
   };
 }
 
-function avEvalForm(evalId) {
+/**
+ * 시험지·답안지(채점 기준표) PDF 를 AI가 읽어 출제 화면을 채운다. 저장은 선생님이 확인한 뒤 직접 한다.
+ */
+function avPdfDraft() {
+  modal('PDF로 평가 만들기',
+    '<p class="small">시험지와 답안지(채점 기준표·루브릭) PDF를 넣으면 AI가 읽어서 <b>출제 화면을 채워 줍니다</b>. ' +
+    '바로 저장되지 않으니, 채워진 내용을 확인하고 고친 뒤 [저장]하세요.</p>' +
+    '<div class="field mt"><label>PDF 파일 (여러 개 가능, 모두 합쳐 6MB 이하)</label>' +
+      '<input type="file" id="pdfFiles" accept="application/pdf,.pdf" multiple></div>' +
+    '<div class="hint">스캔한 PDF도 읽을 수 있지만, 글자가 흐리면 틀리게 옮길 수 있습니다. 문항이 많으면 1분 정도 걸립니다.</div>',
+    [
+      { label: '취소', onClick: closeModal },
+      { label: '읽어 오기', kind: 'primary', onClick: function () {
+        var fs = Array.prototype.slice.call(($('pdfFiles') && $('pdfFiles').files) || []);
+        if (!fs.length) { toast('PDF 파일을 골라 주세요.', true); return; }
+        var size = fs.reduce(function (t, f) { return t + f.size; }, 0);
+        if (size > 6.5 * 1024 * 1024) { toast('PDF가 너무 큽니다. 모두 합쳐 6MB 이하로 줄여 주세요.', true); return; }
+        closeModal();
+        busy(true);
+        toast('AI가 PDF를 읽는 중입니다…');
+        Promise.all(fs.map(readPdfBase64))
+          .then(function (files) { return call('adminDraftFromPdf', S.token, files); })
+          .then(function (draft) {
+            busy(false);
+            avEvalForm(null, draft);
+            toast('채워 넣었습니다. 내용을 확인하고 저장하세요.');
+          })
+          .catch(function (e) { busy(false); toast(errMsg(e), true); });
+      } }
+    ]);
+}
+
+function readPdfBase64(file) {
+  return new Promise(function (resolve, reject) {
+    var r = new FileReader();
+    r.onload = function () {
+      var s = String(r.result || '');
+      resolve({ name: file.name, mime: 'application/pdf', data: s.slice(s.indexOf(',') + 1) });
+    };
+    r.onerror = function () { reject(new Error('파일을 읽지 못했습니다: ' + file.name)); };
+    r.readAsDataURL(file);
+  });
+}
+
+function avEvalForm(evalId, draft) {
   var work = function (e) {
     AV.evalId = evalId || '';
     AV.items = (e && e.문항 && e.문항.length) ? e.문항.map(function (q) {
@@ -2073,6 +2119,21 @@ function avEvalForm(evalId) {
     avPaintPassageMode();
     avPaintItems();
 
+    if (e && e.확인할점) {   // PDF 로 만든 초안
+      var notes = e.확인할점 || [];
+      var box = document.createElement('div');
+      box.className = 'card';
+      box.innerHTML =
+        '<div class="card-head"><h2>PDF에서 읽어 온 초안입니다</h2><div class="spacer"></div>' +
+          '<span class="badge info">아직 저장 안 됨</span></div>' +
+        '<div class="card-sub">교과와 대상 학급을 고르고, 문항·예시 답안·루브릭이 PDF와 같은지 확인한 뒤 [저장]하세요.</div>' +
+        (notes.length
+          ? '<div class="notice warn" style="white-space:pre-wrap"><b>확인할 점</b>\n' +
+            notes.map(function (n) { return '· ' + esc(n); }).join('\n') + '</div>'
+          : '<div class="notice info">AI가 따로 짚은 확인할 점은 없습니다.</div>');
+      $('avBody').insertBefore(box, $('avBody').firstChild);
+    }
+
     on('avBack', 'click', avEvalList);
     on('avAddItem', 'click', function () {
       avCollectItems();
@@ -2096,6 +2157,7 @@ function avEvalForm(evalId) {
     on('avSave', 'click', avSaveEvaluation);
   };
 
+  if (draft) { work(draft); return; }
   if (!evalId) { work(null); return; }
   busy(true);
   call('adminGetEvaluation', S.token, evalId)

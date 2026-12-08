@@ -237,7 +237,7 @@ async function callGemini_(prompt, opts) {
 
   var key = getGeminiKey_();
   var body = JSON.stringify({
-    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    contents: [{ role: 'user', parts: opts.parts || [{ text: prompt }] }],
     generationConfig: {
       temperature: 0,
       responseMimeType: 'application/json',
@@ -570,4 +570,143 @@ async function retryPendingEvaluations() {
   if (!getGradingSettings_().autoEval) return 0;
   var r = await runPendingBatches_(function () { return true; }, __TIME_LIMIT_MS);
   return r.processed;
+}
+
+/* ============================================================
+ * PDF 로 평가 초안 만들기 — 시험지·답안지(루브릭) PDF 를 읽어 출제 화면에 채울 초안을 만든다
+ * 저장은 하지 않는다. 관리자가 출제 화면에서 확인·수정한 뒤 [저장]한다.
+ * ========================================================== */
+
+function draftSchema_() {
+  return {
+    type: 'OBJECT',
+    properties: {
+      평가명: { type: 'STRING' },
+      지문제목: { type: 'STRING' },
+      지문: { type: 'STRING', description: '학생에게 보여 줄 공통 지문 원문. 없으면 빈 문자열' },
+      AI지문요약: { type: 'STRING', description: '지문이 길 때 채점에 필요한 사실만 한 줄에 하나씩. 짧거나 없으면 빈 문자열' },
+      문항: {
+        type: 'ARRAY',
+        items: {
+          type: 'OBJECT',
+          properties: {
+            유형: { type: 'STRING', description: '서술형 또는 논술형' },
+            배점: { type: 'NUMBER' },
+            문항지문: { type: 'STRING', description: '이 문항에만 딸린 자료. 없으면 빈 문자열' },
+            문항: { type: 'STRING' },
+            예시답안: { type: 'STRING' },
+            글자수제한: { type: 'NUMBER' },
+            인정표현: { type: 'STRING', description: '예시 답안과 말은 달라도 인정할 표현. 없으면 빈 문자열' },
+            근거범위: { type: 'STRING', description: '지문만 / 지문밖허용 / 빈 문자열' },
+            루브릭: {
+              type: 'ARRAY',
+              items: {
+                type: 'OBJECT',
+                properties: {
+                  평가요소: { type: 'STRING' },
+                  수준: { type: 'STRING' },
+                  기준내용: { type: 'STRING' },
+                  점수: { type: 'NUMBER' }
+                },
+                required: ['평가요소', '수준', '기준내용', '점수']
+              }
+            }
+          },
+          required: ['유형', '배점', '문항', '예시답안', '루브릭']
+        }
+      },
+      확인할점: { type: 'ARRAY', items: { type: 'STRING' }, description: 'PDF에 없어서 짐작으로 채웠거나 선생님이 꼭 확인해야 할 부분' }
+    },
+    required: ['평가명', '문항', '확인할점']
+  };
+}
+
+function draftPrompt_() {
+  return [
+    '당신은 초등학교 서·논술형 평가 출제를 돕는 도우미입니다.',
+    '첨부한 PDF(시험지, 답안지·채점 기준표)를 읽고, 평가 등록 화면에 채울 초안을 만드세요.',
+    '',
+    '[규칙]',
+    '- PDF에 있는 문항, 지문, 예시 답안, 채점 기준은 고치지 말고 그대로 옮깁니다. 줄바꿈도 살립니다.',
+    '- 문항 번호 순서대로 문항 배열에 넣습니다. 객관식·단답형처럼 서술형이 아닌 문항은 넣지 말고 확인할점에 적습니다.',
+    '- 루브릭은 평가요소마다 수준(상·중·하 등)을 2~3개 두고, 각 수준에 기준 문장과 점수를 넣습니다.',
+    '- 평가요소별 최고점의 합은 그 문항의 배점과 같아야 합니다. 맞지 않으면 PDF대로 두고 확인할점에 적습니다.',
+    '- 가장 낮은 수준(0점이나 최저점)이 PDF에 없으면 "답이 없거나 문항과 관계없다" 같은 기준을 추가하고 확인할점에 적습니다.',
+    '- 기준 문장에 "적절히", "충분히", "잘"처럼 사람마다 다르게 읽히는 말이 있으면 그대로 옮기되, 확인할 수 있는 표현으로 바꿀 만한 곳을 확인할점에 적습니다.',
+    '- PDF에 예시 답안이나 채점 기준이 없는 문항은 문항 내용을 보고 초안을 만들되, 반드시 "○번 예시 답안(또는 루브릭)은 PDF에 없어 새로 만든 초안" 이라고 확인할점에 적습니다.',
+    '- 배점이 PDF에 없으면 루브릭 최고점의 합으로 정하고 확인할점에 적습니다.',
+    '- 글자수제한은 PDF에 있으면 그대로, 없으면 서술형 300, 논술형 600으로 둡니다.',
+    '- 근거범위: 지문에서 근거를 찾게 하는 문항은 "지문만", 자기 생각·경험을 근거로 쓰게 하는 문항은 "지문밖허용", 판단이 어려우면 빈 문자열.',
+    '- 평가명은 PDF의 제목이나 단원명을 쓰고, 없으면 내용으로 짧게 짓습니다.',
+    '- 학생 이름 같은 개인정보가 PDF에 있어도 옮기지 않습니다.',
+    '지정된 JSON 형식으로만 답하세요.'
+  ].join('\n');
+}
+
+async function adminDraftFromPdf(token, files) {
+  requireAdmin_(token);
+  var list = (files || []).filter(function (f) { return f && f.data; });
+  if (!list.length) throw new Error('PDF 파일을 골라 주세요.');
+  if (list.length > 4) throw new Error('PDF는 한 번에 4개까지 넣을 수 있습니다.');
+  var total = 0;
+  list.forEach(function (f) {
+    if (String(f.mime || 'application/pdf') !== 'application/pdf') throw new Error('PDF 파일만 넣을 수 있습니다: ' + (f.name || ''));
+    total += String(f.data).length;
+  });
+  if (total > 9 * 1024 * 1024) throw new Error('PDF가 너무 큽니다. 모두 합쳐 6MB 이하로 줄여 주세요.');
+
+  var parts = list.map(function (f) { return { inline_data: { mime_type: 'application/pdf', data: f.data } }; });
+  parts.push({ text: draftPrompt_() });
+
+  var draft;
+  try {
+    draft = await callGemini_(null, { retries: 1, schema: draftSchema_(), parts: parts });
+  } catch (err) {
+    throw new Error('PDF를 읽지 못했습니다.\n' + err.message);
+  }
+
+  // 화면이 바로 쓸 수 있게 다듬는다
+  var notes = Array.isArray(draft['확인할점']) ? draft['확인할점'].slice() : [];
+  var items = (draft['문항'] || []).map(function (q, i) {
+    var rubric = (q['루브릭'] || []).map(function (r) {
+      return { 평가요소: String(r['평가요소'] || '').trim(), 수준: String(r['수준'] || '').trim(),
+               기준내용: String(r['기준내용'] || '').trim(), 점수: Number(r['점수']) || 0, 수준예시: '' };
+    }).filter(function (r) { return r.평가요소 && r.수준; });
+    var max = 0;
+    rubricByElementMax_(rubric).forEach(function (v) { max += v; });
+    var pts = Number(q['배점']) || max || 0;
+    if (rubric.length && Math.abs(max - pts) > 0.001) {
+      notes.push((i + 1) + '번 문항: 요소별 최고점 합(' + max + '점)과 배점(' + pts + '점)이 다릅니다. 저장 전에 맞춰 주세요.');
+    }
+    var ev = String(q['근거범위'] || '').trim();
+    var type = String(q['유형'] || '') === '논술형' ? '논술형' : '서술형';
+    return {
+      유형: type,
+      배점: pts,
+      문항지문: String(q['문항지문'] || ''),
+      문항: String(q['문항'] || ''),
+      예시답안: String(q['예시답안'] || ''),
+      글자수제한: Number(q['글자수제한']) || (type === '논술형' ? 600 : 300),
+      인정표현: String(q['인정표현'] || ''),
+      맞춤법반영: '아니오',
+      근거범위: (ev === '지문만' || ev === '지문밖허용') ? ev : '',
+      루브릭: rubric
+    };
+  });
+  if (!items.length) throw new Error('PDF에서 서술형·논술형 문항을 찾지 못했습니다.');
+
+  var passage = String(draft['지문'] || '');
+  var summary = String(draft['AI지문요약'] || '').trim();
+  return {
+    평가명: String(draft['평가명'] || '').trim(),
+    지문제목: String(draft['지문제목'] || ''),
+    지문: passage,
+    AI지문방식: summary && passage.length > 800 ? '요약' : '전체',
+    AI지문요약: summary,
+    대상학급: '전체',
+    공개여부: '비공개',
+    문항: items,
+    확인할점: notes,
+    모델: LAST_MODEL_USED || getGeminiModel_()
+  };
 }
