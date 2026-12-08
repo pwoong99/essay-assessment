@@ -39,6 +39,10 @@ const call = async (who, fn, ...args) => {
   else if (who) auth = { uid: who, token: { firebase: { sign_in_provider: 'password' } } };
   return api.run({ data: { fn, args }, auth, rawRequest: {} });
 };
+const callAs = async (who, cls, fn, ...args) => {
+  const auth = { uid: 'g-' + who.google, token: { email: who.google, email_verified: true, firebase: { sign_in_provider: 'google.com' } } };
+  return api.run({ data: { fn, args, asClass: cls }, auth, rawRequest: {} });
+};
 const throws = async (p, re, m) => { try { await p; fail++; console.log('FAIL(no throw):', m); } catch (e) { if (re.test(e.message)) pass++; else { fail++; console.log('FAIL(wrong):', m, e.message); } } };
 
 const sPw = (n, p) => 'ESSAY|' + n.replace(/\s+/g, '') + '|' + p;
@@ -137,6 +141,16 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   await call(su, 'adminAddTeacher', '6-1', '최담임', 'choi61@gmail.com');
   const t1 = G('choi61@gmail.com');
   await throws(call(t1, 'teacherGetSubmissions', evId), /우리 반 대상/, '다른 반 평가 막음');
+
+  // 관리자는 학급을 골라 담임처럼 본다
+  await throws(call(su, 'teacherGetSubmissions', evId), /담임 학급이 없는/, '최고관리자 학급 없이 막음');
+  const suSub = await callAs(su, '6-3', 'teacherGetSubmissions', evId);
+  ok(suSub.rows.length === 3 && suSub.rows.some(r => r.확정합 === 3), '최고관리자 6-3 답안·점수 보기');
+  const suAns = await callAs(su, '6-3', 'teacherGetStudentAnswers', evId, '1');
+  ok(suAns.문항[0].확정점수 === 3, '최고관리자 학생 답안 보기');
+  ok((await callAs(su, '6-3', 'teacherGetStudents')).length === 3, '최고관리자 학생 목록');
+  await throws(callAs(su, '6-99', 'teacherGetSubmissions', evId), /학급을 올바르게/, '없는 학급 막음');
+  await throws(callAs(t1, '6-3', 'teacherGetSubmissions', evId), /관리자 권한/, '담임은 다른 반 못 봄');
 
   // 초기화·삭제
   ok((await call(t, 'teacherResetAnswers', evId, '3')).students === 1, '교사 답안 초기화');

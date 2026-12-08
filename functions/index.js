@@ -596,6 +596,14 @@ exports.api = onCall({ concurrency: 1, timeoutSeconds: 540, memory: '512MiB' }, 
       };
     }
 
+    // 관리자는 교사 화면에서 학급을 골라 그 반을 담임처럼 볼 수 있다
+    const asClass = String((req.data && req.data.asClass) || '').trim();
+    if (asClass && /^teacher/.test(fn) && me && me.type === 'teacher') {
+      needAdmin(me);
+      if (ctx.CLASS_LIST.indexOf(asClass) < 0) throw new Error('학급을 올바르게 선택하세요.');
+      me = Object.assign({}, me, { classroom: asClass });
+    }
+
     if (ACCOUNT[fn]) return await ACCOUNT[fn](me, ...args);
 
     const target = ctx[fn];

@@ -25,6 +25,7 @@ var S = {
   isSuper: false,
   isHomeroom: false,
   mode: 'teacher',   // 관리자 겸 담임일 때 'teacher' / 'admin'
+  viewClass: '',     // 관리자가 교사 화면에서 보는 학급
   opts: null
 };
 
@@ -35,8 +36,15 @@ function call(fn) {
   var args = Array.prototype.slice.call(arguments, 1);
   if (args.length && args[0] === S.token && S.token) args.shift(); // 예전 세션 토큰 자리는 쓰지 않는다
   if (!READ_ONLY_FNS[fn]) VIEW_CACHE = {}; // 값을 바꾸는 호출이면 캐시를 버린다
-  return FB.api(fn, args);
+  return FB.api(fn, args, asClassFor(fn));
 }
+
+/** 관리자가 교사 화면에서 다른 반을 볼 때 서버에 알려 줄 학급 */
+function asClassFor(fn) {
+  if (!S.isAdmin || !S.viewClass || !/^teacher/.test(fn)) return '';
+  return S.viewClass;
+}
+function tvClass() { return S.viewClass || S.classroom; }
 
 /** 예전 진단 화면용. Firebase 판에서는 서버 함수가 한 곳에 모여 있어 늘 있다 */
 function hasServerFn(fn) { return true; }
@@ -83,7 +91,7 @@ function loadView(key, fn, args, paint) {
 function callAsync(fn) {
   var args = Array.prototype.slice.call(arguments, 1);
   if (args.length && args[0] === S.token && S.token) args.shift();
-  FB.api(fn, args).catch(function () {});
+  FB.api(fn, args, asClassFor(fn)).catch(function () {});
 }
 
 function busy(on) { document.getElementById('loading').classList.toggle('on', !!on); }
@@ -159,7 +167,7 @@ function paintTopbar() {
     $('brandSub').textContent = (S.mode === 'admin' ? '관리자' : '교사');
     $('who').textContent = (S.isHomeroom ? S.classroom + ' ' : '') + S.name + ' 선생님';
     var sw = $('switchBtn');
-    if (S.isAdmin && S.isHomeroom) {
+    if (S.isAdmin) {
       sw.style.display = '';
       sw.textContent = (S.mode === 'admin' ? '교사 화면' : '관리자 화면');
     } else {
@@ -356,6 +364,7 @@ function applyTeacherSession(r) {
   S.isSuper = !!r.isSuper;
   S.isHomeroom = !!r.isHomeroom;
   S.mode = (S.isAdmin && !S.isHomeroom) ? 'admin' : 'teacher';
+  S.viewClass = '';
   paintTopbar();
 }
 
@@ -682,7 +691,8 @@ function studentDone() {
 var TV = { tab: 'dash', evalId: null, number: null };
 
 function teacherHome() {
-  if (!S.isHomeroom) {
+  if (S.isAdmin && !S.isHomeroom && !S.viewClass) S.viewClass = ((S.opts && S.opts.classes) || ['6-1'])[0];
+  if (!S.isHomeroom && !S.isAdmin) {
     render('<div class="wrap narrow" style="padding-top:60px"><div class="card">' +
       '<h2>담임 학급이 없습니다</h2><p class="card-sub mt">이 계정은 비담임입니다. 상단의 관리자 화면을 이용하세요.</p>' +
       '</div></div>');
@@ -695,6 +705,7 @@ function teacherHome() {
 function teacherShell() {
   render(
     '<div class="wrap" style="padding-top:18px">' +
+      (S.isAdmin ? tvClassPicker() : '') +
       '<div class="tabs">' +
         '<button class="tab" data-tab="dash">대시보드</button>' +
         '<button class="tab" data-tab="grade">답안 채점</button>' +
@@ -710,6 +721,29 @@ function teacherShell() {
       teacherPaint();
     });
   });
+  var pick = $('tvClassSel');
+  if (pick) pick.addEventListener('change', function () {
+    S.viewClass = (pick.value === S.classroom && S.isHomeroom) ? '' : pick.value;
+    dropViewCache();
+    TV.evalId = null; TV.answerId = null; TV.number = null;
+    teacherPaint();
+  });
+}
+
+/** 관리자용 학급 고르기 — 고른 반을 담임처럼 보고 채점할 수 있다 */
+function tvClassPicker() {
+  var list = (S.opts && S.opts.classes) || [];
+  var cur = tvClass();
+  return '<div class="card" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 16px;margin-bottom:12px">' +
+    '<b>학급 보기</b>' +
+    '<select id="tvClassSel" style="width:auto;min-width:110px">' +
+      list.map(function (c) {
+        return '<option value="' + esc(c) + '"' + (c === cur ? ' selected' : '') + '>' + esc(c) +
+          (S.isHomeroom && c === S.classroom ? ' (우리 반)' : '') + '</option>';
+      }).join('') +
+    '</select>' +
+    '<span class="card-sub">관리자는 모든 반의 답안과 점수를 볼 수 있습니다. 점수를 확정하면 확정교사에 내 이름이 남습니다.</span>' +
+  '</div>';
 }
 
 function teacherPaint() {
@@ -968,7 +1002,7 @@ function tvPaintSubmissions(d) {
   on('tvResetAll', 'click', function () {
     if (!submitted.length) { toast('제출한 학생이 없습니다.'); return; }
     var k = submitted.reduce(function (t, r) { return t + (r.확정문항수 || 0); }, 0);
-    doReset('', '<b>' + esc(S.classroom) + ' 제출 학생 ' + submitted.length + '명</b>', k, true);
+    doReset('', '<b>' + esc(tvClass()) + ' 제출 학생 ' + submitted.length + '명</b>', k, true);
   });
   Array.prototype.forEach.call(document.querySelectorAll('[data-rsa]'), function (el) {
     el.addEventListener('click', function () {
@@ -1318,7 +1352,7 @@ function defaultPw(cls, num) {
 function tvStudents() {
   loadView('tv:students', 'teacherGetStudents', [S.token], function (list) {
     paintStudentManager({
-      cls: S.classroom,
+      cls: tvClass(),
       list: list,
       body: tvBody,
       reload: tvStudents,

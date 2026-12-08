@@ -53,9 +53,9 @@ function friendly(e) {
 window.FB = {
   ready,
 
-  async api(fn, args) {
+  async api(fn, args, asClass) {
     try {
-      const r = await apiFn({ fn, args: args || [] });
+      const r = await apiFn(asClass ? { fn, args: args || [], asClass } : { fn, args: args || [] });
       return r.data;
     } catch (e) {
       if (e && e.code === 'functions/deadline-exceeded') throw new Error('시간이 오래 걸려 멈췄습니다. 다시 눌러 주세요.');

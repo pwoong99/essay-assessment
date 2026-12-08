@@ -23,7 +23,7 @@ const p2=n=>{const s=String(n).trim();return /^\\d+$/.test(s)?String(Number(s)).
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json','X-Uid':sessionStorage.getItem('uid')||''},body:JSON.stringify(b)}).then(r=>r.json()).then(j=>{if(j.error)throw new Error(j.error);return j.data;});
 async function login(email,pw){const uid=await post('/login',{email,pw});if(!uid)throw new Error('입력한 정보가 일치하지 않습니다.');sessionStorage.setItem('uid',uid);}
 window.FB={ready:Promise.resolve(),
- api:(fn,args)=>post('/api',{fn,args}),
+ api:(fn,args,asClass)=>post('/api',asClass?{fn,args,asClass}:{fn,args}),
  studentLogin:(c,n,name,pw)=>login('s-'+String(c).trim()+'-'+p2(n)+'@'+S,'ESSAY|'+nn(name)+'|'+pw),
  teacherLogin:async()=>sessionStorage.setItem('uid','g:'+(window.__GOOGLE||'pwoong99@gmail.com')),
  currentEmail:()=>window.__GOOGLE||'',
