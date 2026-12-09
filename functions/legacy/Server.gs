@@ -23,11 +23,12 @@
 var APP_INFO = {
   이름: '서·논술형 평가 보조 시스템',
   만든이: '푸르이든',
-  버전: '2.31'
+  버전: '2.32'
 };
 
 /** 변경 기록 (최신이 위). 날짜를 모르는 예전 기록은 비워 둔다. */
 var CHANGELOG = [
+  { 버전: '2.32', 날짜: '2026-12-09', 구분: '수정', 내용: '결과 PDF에 문항별 점수 표시 — 확정 전 문항은 예상 점수(확정 전)로, 위쪽에 예상 합계 추가' },
   { 버전: '2.31', 날짜: '2026-12-08', 구분: '구조', 내용: '학기말 양식 반영 — 채점 유의사항, 교사 직접 채점 문항, 문제 묶음과 상·중·하 피드백(결과 PDF), PDF로 평가 만들기가 유의사항·예상 오답·피드백까지 읽기, 반 전체 답안지 한 번에 올리기(1명당 장 수로 나눠 AI가 학생 찾기)' },
   { 버전: '2.21', 날짜: '2026-12-08', 구분: '구조', 내용: '교사 대신 제출 — 종이 답안지 사진·PDF를 AI가 옮겨 적고 교사가 확인해 학생 이름으로 제출(비공개 평가도 가능, 다시 제출 지원)' },
   { 버전: '2.11', 날짜: '2026-12-08', 구분: '수정', 내용: '관리자(최고관리자 포함)가 교사 화면에서 학급을 골라 모든 반의 답안·점수를 보고 채점할 수 있게 함' },
@@ -2162,6 +2163,8 @@ function reportCss_() {
     '.note{background:#fdf4e3;}',
     '.fail{color:#b42318;}',
     '.fb{border-color:#c9d3ff;}',
+    '.ih .sc{float:right;font-weight:700;}',
+    '.ih .sc.pred{color:#9a5b00;font-weight:600;}',
     '.fb .ih{background:#e8f6ee;}',
     '.foot{color:#9ca3af;font-size:8.5pt;margin-top:8px;}'
   ].join('');
@@ -2175,12 +2178,31 @@ function studentReportHtml_(ev, items, stu, rows, maxScore) {
   var total = confirmed.length ? sumNum_(confirmed, '확정점수') : '-';
   var pending = confirmed.length < items.length;
 
+  // 문항별 점수: 확정했으면 확정 점수, 아니면 예상 점수
+  var itemScore = function (a) {
+    if (!a) return { v: '', kind: 'none' };
+    if (a['상태'] === ST_CONFIRMED && a['확정점수'] !== '') return { v: Number(a['확정점수']), kind: 'conf' };
+    if (a['AI예상점수'] !== '' && a['AI예상점수'] !== null && a['상태'] !== ST_AI_FAIL) return { v: Number(a['AI예상점수']), kind: 'pred' };
+    return { v: '', kind: 'none' };
+  };
+  var mixed = 0, mixedAll = true;
+  items.forEach(function (q) {
+    var sc = itemScore(byItem[q['문항ID']]);
+    if (sc.kind === 'none') mixedAll = false; else mixed += sc.v;
+  });
+  mixed = Math.round(mixed * 100) / 100;
+
   var h = [];
   h.push('<h1>' + escHtml_(ev['평가명']) + '</h1>');
   h.push('<div class="meta">' + escHtml_(stu.classroom) + ' ' + escHtml_(stu.number) + '번 ' + escHtml_(stu.name) +
          ' · 제출 ' + escHtml_(rows[0]['제출시각']) + '</div>');
-  h.push('<table class="sum"><tr><td class="k">점수</td><td><b>' + total + ' / ' + maxScore + '</b>' +
-         (pending ? ' (채점 중인 문항 있음)' : '') + '</td></tr></table>');
+  var sumRows = '<tr><td class="k">' + (pending ? '확정 점수' : '점수') + '</td><td><b>' + total + ' / ' + maxScore + '</b>' +
+         (pending ? ' (확정 ' + confirmed.length + ' / ' + items.length + '문항)' : '') + '</td></tr>';
+  if (pending) {
+    sumRows += '<tr><td class="k">예상 합계</td><td><b>' + mixed + ' / ' + maxScore + '</b>' +
+      ' (확정 전 문항은 예상 점수로 더함' + (mixedAll ? '' : ', 채점 전 문항은 0점으로 계산') + ')</td></tr>';
+  }
+  h.push('<table class="sum">' + sumRows + '</table>');
 
   var fbByLast = {};
   feedbackFor_(ev, items, rows).forEach(function (g) {
@@ -2190,7 +2212,11 @@ function studentReportHtml_(ev, items, stu, rows, maxScore) {
   items.forEach(function (q) {
     var a = byItem[q['문항ID']];
     h.push('<div class="item">');
-    h.push('<div class="ih">' + q['순서'] + '번 문항 (' + escHtml_(q['유형']) + ', ' + q['배점'] + '점)</div>');
+    var sc = itemScore(a);
+    var scTxt = sc.kind === 'conf' ? '<span class="sc">' + sc.v + ' / ' + q['배점'] + '점</span>'
+      : sc.kind === 'pred' ? '<span class="sc pred">예상 ' + sc.v + ' / ' + q['배점'] + '점 (확정 전)</span>'
+      : '<span class="sc pred">채점 전</span>';
+    h.push('<div class="ih">' + q['순서'] + '번 문항 (' + escHtml_(q['유형']) + ', ' + q['배점'] + '점)' + scTxt + '</div>');
     h.push('<div class="sec"><div class="lb">문항</div>' + htmlLines_(q['문항']) + '</div>');
     h.push('<div class="sec"><div class="lb">학생 답안</div>' + (a ? htmlLines_(a['답안']) : '-') + '</div>');
 

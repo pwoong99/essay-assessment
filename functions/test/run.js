@@ -145,6 +145,7 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   const dash = await call(t, 'teacherDashboard');
   ok(dash.요약.학생수 === 3, '대시보드');
   const pdf = await call(t, 'teacherExportPdf', evId, '');
+  ok(/3 \/ 5점<\/span>/.test(pdf.html) && /예상 4 \/ 5점 \(확정 전\)/.test(pdf.html) && /예상 합계/.test(pdf.html), 'PDF 문항별 점수(확정·예상)');
   ok(pdf.count === 2 && /<html/.test(pdf.html) && !/AI/.test(pdf.html.replace(/<style>[^]*?<\/style>/, '')), 'PDF용 HTML');
 
   // 다른 반 담임은 못 봄
