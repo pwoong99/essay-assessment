@@ -929,6 +929,8 @@ function tvPaintSubmissions(d) {
   var e = d.평가;
   var evalId = e.평가ID;
   TV.evalId = evalId;
+  TV.subList = { evalId: evalId, cls: tvClass(), rows: (d.rows || []).filter(function (r) { return r.제출; })
+    .map(function (r) { return { 번호: String(r.번호), 이름: r.이름 }; }) };
 
   var html =
     '<div class="card">' +
@@ -1647,6 +1649,39 @@ function tvAnswer(evalId, number) {
            [S.token, evalId, number], tvPaintAnswer);
 }
 
+/** 답안 보기 맨 아래: 이전 학생 / 다음 학생 (제출한 학생만, 번호 순) */
+function tvPaintStudentNav(evalId, number) {
+  var box = $('tvStuNav');
+  if (!box) return;
+  var L = TV.subList;
+  if (!L || L.evalId !== evalId || L.cls !== tvClass()) {
+    box.innerHTML = '<div class="small muted center">학생 목록을 불러오는 중…</div>';
+    call('teacherGetSubmissions', S.token, evalId).then(function (d) {
+      TV.subList = { evalId: evalId, cls: tvClass(), rows: (d.rows || []).filter(function (r) { return r.제출; })
+        .map(function (r) { return { 번호: String(r.번호), 이름: r.이름 }; }) };
+      if (TV.evalId === evalId && String(TV.number) === String(number)) tvPaintStudentNav(evalId, number);
+    }).catch(function () { box.innerHTML = ''; box.style.display = 'none'; });
+    return;
+  }
+  var rows = L.rows;
+  var i = -1;
+  rows.forEach(function (r, k) { if (Number(r.번호) === Number(number)) i = k; });
+  var prev = i > 0 ? rows[i - 1] : null;
+  var next = i >= 0 && i < rows.length - 1 ? rows[i + 1] : null;
+  box.innerHTML =
+    '<div style="display:flex;align-items:center;gap:10px">' +
+      (prev ? '<button id="tvPrevStu">← 이전 학생 · ' + esc(prev.번호) + '번 ' + esc(prev.이름) + '</button>'
+            : '<button disabled>← 이전 학생 없음</button>') +
+      '<div style="flex:1;text-align:center">' +
+        (i >= 0 ? '<span class="small muted">' + (i + 1) + ' / ' + rows.length + '명</span>' : '') + '</div>' +
+      (next ? '<button class="primary" id="tvNextStu">다음 학생 · ' + esc(next.번호) + '번 ' + esc(next.이름) + ' →</button>'
+            : '<button disabled>마지막 학생입니다</button>') +
+    '</div>';
+  var go = function (r) { tvAnswer(evalId, r.번호); window.scrollTo(0, 0); };
+  on('tvPrevStu', 'click', function () { go(prev); });
+  on('tvNextStu', 'click', function () { go(next); });
+}
+
 function tvPaintAnswer(d) {
   var evalId = d.평가.평가ID;
   var number = d.학생.번호;
@@ -1801,7 +1836,9 @@ function tvPaintAnswer(d) {
       '</div>';
   });
 
+  html += '<div class="card" id="tvStuNav"></div>';
   tvBody(html);
+  tvPaintStudentNav(evalId, number);
 
   on('tvBackSub', 'click', function () { tvSubmissions(TV.evalId); });
 
