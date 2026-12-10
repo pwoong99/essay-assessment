@@ -170,7 +170,8 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   const rd = await call(t, 'teacherReadAnswerFiles', evId, '4', [{ name: 'a.jpg', mime: 'image/jpeg', data: '/9j/' }]);
   ok(rd.답안[qid] === '일회용품을 줄[?]자' && rd.확인할점.some(n => /홍길동/.test(n)) && rd.확인할점.some(n => /\[\?\]/.test(n)), '답안지 옮겨 적기 ' + JSON.stringify(rd.확인할점));
   await throws(call(t, 'teacherReadAnswerFiles', evId, '4', [{ name: 'a.txt', mime: 'text/plain', data: 'x' }]), /사진/, '사진·PDF만');
-  const ps = await call(t, 'teacherSubmitForStudent', evId, '4', { [qid]: '일회용품을 줄이자' });
+  const ps = await call(t, 'teacherSubmitForStudent', evId, '4', { [qid]: '일회용품을 줄이자' }, false, 'ocr');
+  ok((await call(t, 'teacherGetStudentAnswers', evId, '4')).문항[0].제출방식 === '손글씨인식', '손글씨 인식 표시');
   ok(ps.ok && !ps.다시제출, '대리 제출');
   sub = await call(t, 'teacherGetSubmissions', evId);
   ok(sub.rows.find(r => String(r.번호) === '4').제출, '대리 제출 반영');
@@ -247,11 +248,16 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   ok((await call(t, 'teacherGetSubmissions', xev)).대기인원 === 0, '교사 채점 문항은 대기에 안 셈');
   await throws(call(t, 'teacherReevaluateItem', xa.문항[1].답안ID), /직접 채점/, '그리기 문항 AI 재평가 막음');
   ok(xa.피드백[0].확정 === false && xa.피드백[0].수준 === '', '확정 전 피드백 없음');
-  await call(t, 'teacherConfirmScore', xa.문항[0].답안ID, 2, false, '');
+  ok(xa.문항[0].AI요소상세 && xa.문항[0].AI요소상세.요소.length === 2 && xa.문항[0].AI요소상세.총평 && xa.문항[0].제출방식 === '학생', 'AI 요소 상세·제출방식 ' + JSON.stringify(xa.문항[0].AI요소상세));
+  await throws(call(t, 'teacherConfirmScore', xa.문항[0].답안ID, '', false, '', { 주장: 2, 근거: 0 }), /주장.*1점 이하/, '요소 점수 상한');
+  await call(t, 'teacherConfirmScore', xa.문항[0].답안ID, '', false, '', { 주장: 1, 근거: 1 }, '근거 −1점: 막연함');
   await call(t, 'teacherConfirmScore', xa.문항[1].답안ID, 2, false, '');
+  const xa2 = await call(t, 'teacherGetStudentAnswers', xev, '1');
+  ok(xa2.문항[0].확정점수 === 2 && xa2.문항[0].확정요소점수.근거 === 1 && xa2.문항[0].감점사유 === '근거 −1점: 막연함', '요소별 확정·감점 사유');
   xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
   ok(xa.피드백[0].점수 === 4 && xa.피드백[0].수준 === '중' && xa.피드백[0].피드백 === '보통입니다' && xa.피드백[0].이름 === '문제 1', '피드백 중 ' + JSON.stringify(xa.피드백));
   const xpdf = await call(t, 'teacherExportPdf', xev, '1');
+  ok(/감점 사유/.test(xpdf.html) && /막연함/.test(xpdf.html), 'PDF 감점 사유');
   ok(/문제 1 피드백/.test(xpdf.html) && /보통입니다/.test(xpdf.html) && /선생님이 채점했습니다/.test(xpdf.html), '결과 PDF 피드백');
   await call(t, 'teacherUnconfirmScore', xa.문항[1].답안ID);
   xa = await call(t, 'teacherGetStudentAnswers', xev, '1');

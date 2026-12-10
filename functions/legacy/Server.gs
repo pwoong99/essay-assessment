@@ -23,11 +23,12 @@
 var APP_INFO = {
   이름: '서·논술형 평가 보조 시스템',
   만든이: '푸르이든',
-  버전: '2.33'
+  버전: '2.43'
 };
 
 /** 변경 기록 (최신이 위). 날짜를 모르는 예전 기록은 비워 둔다. */
 var CHANGELOG = [
+  { 버전: '2.43', 날짜: '2026-12-10', 구분: '구조', 내용: '채점 상세 화면 새 구성 — 문항 탭(점수 표시), 채점 요소별 점수 조정과 AI가 그 점수를 준 까닭, 감점 사유 요약(결과 PDF 반영), AI와 판정 다름, 손글씨 인식·학생 직접 작성 표시, 위쪽 이전·다음 학생' },
   { 버전: '2.33', 날짜: '2026-12-10', 구분: '수정', 내용: '답안 채점 화면 맨 아래에 이전 학생·다음 학생 버튼(제출한 학생만 번호 순)' },
   { 버전: '2.32', 날짜: '2026-12-09', 구분: '수정', 내용: '결과 PDF에 문항별 점수 표시 — 확정 전 문항은 예상 점수(확정 전)로, 위쪽에 예상 합계 추가' },
   { 버전: '2.31', 날짜: '2026-12-08', 구분: '구조', 내용: '학기말 양식 반영 — 채점 유의사항, 교사 직접 채점 문항, 문제 묶음과 상·중·하 피드백(결과 PDF), PDF로 평가 만들기가 유의사항·예상 오답·피드백까지 읽기, 반 전체 답안지 한 번에 올리기(1명당 장 수로 나눠 AI가 학생 찾기)' },
@@ -133,7 +134,8 @@ var SCHEMA = {
   '루브릭': [['루브릭ID','text'],['평가ID','text'],['문항ID','text'],['순서','number'],['평가요소','text'],['수준','text'],['기준내용','text'],['점수','number'],
              ['수준예시','text']],
   '답안':   [['답안ID','text'],['평가ID','text'],['문항ID','text'],['학급','text'],['번호','text'],['이름','text'],['답안','text'],['제출시각','datetime'],['상태','text'],['AI평가내용','text'],['AI요소별점수','text'],['AI예상점수','number'],['확정점수','number'],['확정시각','datetime'],['확정교사','text'],['AI모델','text'],
-             ['판정다름','text'],['교사의견','text'],['의견시각','datetime']],
+             ['판정다름','text'],['교사의견','text'],['의견시각','datetime'],
+             ['AI요소상세','text'],['확정요소점수','text'],['감점사유','text'],['제출방식','text']],
   // 작성 중인 글. 학생 한 명당 한 행이고 제출하면 지운다. 교사에게 보이지 않는다.
   '임시저장': [['임시ID','text'],['평가ID','text'],['학급','text'],['번호','text'],['내용','text'],['저장시각','datetime']]
 };
@@ -1350,6 +1352,12 @@ function adminSaveEvaluation(token, data) {
   return { ok: true, 평가ID: evalId };
 }
 
+function parseJson_(v) {
+  var t = String(v || '').trim();
+  if (!t) return null;
+  try { return JSON.parse(t); } catch (err) { return null; }
+}
+
 /** 제출할 때 문항의 첫 상태 */
 function initialStatus_(q) {
   return q['교사채점'] === '예' ? ST_TEACHER : ST_SUBMITTED;
@@ -2105,6 +2113,10 @@ function teacherGetStudentAnswers(token, evalId, number) {
       상태: a ? a['상태'] : '미제출',
       AI평가내용: a ? a['AI평가내용'] : '',
       AI요소별점수: a ? a['AI요소별점수'] : '',
+      AI요소상세: a ? parseJson_(a['AI요소상세']) : null,
+      확정요소점수: a ? parseJson_(a['확정요소점수']) : null,
+      감점사유: a ? String(a['감점사유'] || '') : '',
+      제출방식: a ? String(a['제출방식'] || '') : '',
       AI예상점수: a ? a['AI예상점수'] : '',
       AI모델: a ? a['AI모델'] : '',
       판정다름: a ? (a['판정다름'] === '예') : false,
@@ -2226,6 +2238,9 @@ function studentReportHtml_(ev, items, stu, rows, maxScore) {
       result = String(a['AI평가내용']).replace(/AI가 이 요소를 판정하지 않았습니다\./g, '판정 없음');
     }
     var conf = a && a['상태'] === ST_CONFIRMED && a['확정점수'] !== '';
+    if (conf && String(a['감점사유'] || '').trim()) {
+      h.push('<div class="sec"><div class="lb">감점 사유</div>' + htmlLines_(a['감점사유']) + '</div>');
+    }
     if (q['교사채점'] === '예') {
       h.push('<div class="sec"><div class="lb">평가 결과</div>' +
              (conf ? '선생님이 채점했습니다. (' + a['확정점수'] + ' / ' + q['배점'] + '점)' : '선생님이 채점하는 중입니다.') + '</div>');
@@ -2306,7 +2321,11 @@ function teacherReevaluateItem(token, answerId) {
 }
 
 /** 문항 하나의 점수 확정 */
-function teacherConfirmScore(token, answerId, score, differs, note) {
+/**
+ * 점수 확정. elemScores = { 평가요소: 점수 } 를 주면 요소별로 검사하고 합계를 확정 점수로 쓴다.
+ * deduction = 감점 사유 요약 (결과 PDF에 들어간다)
+ */
+function teacherConfirmScore(token, answerId, score, differs, note, elemScores, deduction) {
   var s = myClass_(token);
   var a = findRow_('답안', '답안ID', answerId);
   if (!a || String(a['학급']) !== String(s.classroom)) throw new Error('우리 반 답안이 아닙니다.');
@@ -2314,15 +2333,36 @@ function teacherConfirmScore(token, answerId, score, differs, note) {
   var max = q ? Number(q['배점']) : 100;
 
   var n = Number(score);
-  if (isNaN(n)) throw new Error('점수를 숫자로 입력하세요.');
+  var elemJson = '';
+  if (elemScores && typeof elemScores === 'object' && Object.keys(elemScores).length) {
+    var maxByEl = {};
+    readAll_('루브릭').filter(function (r) { return q && r['문항ID'] === q['문항ID']; }).forEach(function (r) {
+      var el = String(r['평가요소'] || '').trim();
+      var sc = Number(r['점수']) || 0;
+      if (el && (maxByEl[el] === undefined || sc > maxByEl[el])) maxByEl[el] = sc;
+    });
+    var sum = 0, clean = {};
+    Object.keys(elemScores).forEach(function (el) {
+      var v = Number(elemScores[el]);
+      if (elemScores[el] === '' || isNaN(v)) throw new Error('"' + el + '" 요소 점수를 숫자로 입력하세요.');
+      var m = maxByEl[el] !== undefined ? maxByEl[el] : max;
+      if (v < 0 || v > m) throw new Error('"' + el + '" 요소는 0점 이상 ' + m + '점 이하로 입력하세요.');
+      clean[el] = v; sum += v;
+    });
+    n = Math.round(sum * 100) / 100;
+    elemJson = JSON.stringify(clean);
+  }
+  if (isNaN(n) || score === '' && !elemJson) throw new Error('점수를 숫자로 입력하세요.');
   if (n < 0 || n > max) throw new Error('0점 이상 ' + max + '점 이하로 입력하세요.');
 
   var fields = {
     '확정점수': n,
     '확정시각': new Date(),
     '확정교사': s.name,
-    '상태': ST_CONFIRMED
+    '상태': ST_CONFIRMED,
+    '확정요소점수': elemJson
   };
+  if (deduction !== undefined && deduction !== null) fields['감점사유'] = String(deduction || '').trim().substring(0, 1500);
   if (differs !== undefined && differs !== null) {
     fields['판정다름'] = differs ? '예' : '';
     fields['교사의견'] = String(note || '').trim().substring(0, 1000);
@@ -2363,6 +2403,13 @@ function teacherConfirmAllFromAi(token, evalId, number) {
   mine.forEach(function (a) {
     if (a['상태'] === ST_CONFIRMED) return;
     if (a['AI예상점수'] === '') { skipped++; return; }
+    var det = parseJson_(a['AI요소상세']);
+    det = det && det['요소'];
+    if (Array.isArray(det) && det.length) {
+      var es = {};
+      det.forEach(function (e) { if (e && e['평가요소'] && e['판정수준'] !== '(판정 없음)') es[e['평가요소']] = Number(e['점수']) || 0; });
+      writeCell_(sh, '답안', a._row, '확정요소점수', JSON.stringify(es));
+    }
     writeCell_(sh, '답안', a._row, '확정점수', Number(a['AI예상점수']));
     writeCell_(sh, '답안', a._row, '확정시각', new Date());
     writeCell_(sh, '답안', a._row, '확정교사', s.name);
@@ -2758,6 +2805,7 @@ function studentSubmitAnswer(token, evalId, answerMap) {
         '답안': String(map[q['문항ID']]),
         '제출시각': now,
         '상태': initialStatus_(q),
+        '제출방식': '학생',
         'AI평가내용': '',
         'AI요소별점수': '',
         'AI예상점수': '',

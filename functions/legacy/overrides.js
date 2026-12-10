@@ -957,7 +957,7 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
 }
 
 /** 교사가 확인한 답안을 그 학생 이름으로 제출. replace 이면 이미 낸 답안(확정 점수 포함)을 지우고 새로 낸다 */
-function teacherSubmitForStudent(token, evalId, number, answerMap, replace) {
+function teacherSubmitForStudent(token, evalId, number, answerMap, replace, source) {
   var form = teacherGetProxyForm(token, evalId, number);
   var s = myClass_(token);
   if (!form.문항.length) throw new Error('문항이 등록되지 않은 평가입니다.');
@@ -979,6 +979,7 @@ function teacherSubmitForStudent(token, evalId, number, answerMap, replace) {
       '답안ID': newId_('A'), '평가ID': evalId, '문항ID': q.문항ID,
       '학급': s.classroom, '번호': form.학생.번호, '이름': form.학생.이름,
       '답안': t || PROXY_BLANK, '제출시각': now, '상태': initialStatus_(q),
+      '제출방식': source === 'ocr' ? '손글씨인식' : '교사입력',
       'AI평가내용': '', 'AI요소별점수': '', 'AI예상점수': '', '확정점수': '', '확정시각': '', '확정교사': '', 'AI모델': ''
     });
   });

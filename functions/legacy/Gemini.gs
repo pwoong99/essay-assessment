@@ -511,7 +511,13 @@ function writeItemResult_(sh, rowIndex, item, result, model) {
     '상태': ST_AI_DONE,
     'AI평가내용': detail,
     'AI요소별점수': per,
+    'AI요소상세': JSON.stringify({
+      요소: scored.lines.map(function (e) { return { 평가요소: e.평가요소, 판정수준: e.판정수준, 점수: e.점수, 근거: e.근거 }; }),
+      총평: String(result['총평'] || '')
+    }),
     'AI예상점수': scored.total,
+    '확정요소점수': '',
+    '감점사유': '',
     'AI모델': model,
     // 새 판정이 나왔으므로 예전 판정에 대해 남긴 의견은 지운다 (짝이 맞지 않게 되므로)
     '판정다름': '',

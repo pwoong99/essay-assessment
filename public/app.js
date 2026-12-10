@@ -1106,6 +1106,7 @@ function tvPaintProxy(f) {
   boxes.forEach(function (b) { count(b); b.addEventListener('input', function () { count(b); }); });
 
   var back = function () { tvSubmissions(evalId); };
+  var usedOcr = false;
   on('pxBack', 'click', back);
   on('pxCancel', 'click', back);
 
@@ -1123,6 +1124,7 @@ function tvPaintProxy(f) {
       })
       .then(function (r) {
         busy(false);
+        usedOcr = true;
         boxes.forEach(function (b) {
           var t = r.답안[b.getAttribute('data-q')];
           if (t != null && t !== '') b.value = t;
@@ -1143,7 +1145,7 @@ function tvPaintProxy(f) {
     boxes.forEach(function (b) { var t = b.value.trim(); map[b.getAttribute('data-q')] = t; if (t) filled++; });
     if (!filled) { toast('답안을 옮겨 적거나 입력해 주세요.', true); return; }
     busy(true);
-    call('teacherSubmitForStudent', S.token, evalId, f.학생.번호, map, !!f.제출됨)
+    call('teacherSubmitForStudent', S.token, evalId, f.학생.번호, map, !!f.제출됨, usedOcr ? 'ocr' : 'typed')
       .then(function (r) {
         busy(false); closeModal();
         toast(f.학생.번호 + '번 ' + f.학생.이름 + ' 답안을 제출했습니다.' + (r.빈문항 ? ' (빈 문항 ' + r.빈문항 + '개)' : ''));
@@ -1546,7 +1548,7 @@ function tvBulkSend() {
          chain = chain.then(function () {
            var map = {};
            b.items.forEach(function (q) { map[q.문항ID] = String(c.answers[q.문항ID] || '').trim(); });
-           return call('teacherSubmitForStudent', S.token, b.evalId, c.번호, map, !!c.replace)
+           return call('teacherSubmitForStudent', S.token, b.evalId, c.번호, map, !!c.replace, 'ocr')
              .then(function () {
                c.sent = true; ok++;
                var rr = bulkRosterRow(c.번호); if (rr) rr.제출 = true;
@@ -1643,6 +1645,7 @@ function tvRunBatch(evalId) {
  * 학생 한 명의 전 문항 채점
  * -------------------------------------------------------- */
 function tvAnswer(evalId, number) {
+  if (TV.ansEval !== evalId) { TV.ansEval = evalId; TV.ansTab = 0; }
   TV.evalId = evalId;
   TV.number = number;
   loadView('tv:ans:' + evalId + ':' + number, 'teacherGetStudentAnswers',
@@ -1682,27 +1685,244 @@ function tvPaintStudentNav(evalId, number) {
   on('tvNextStu', 'click', function () { go(next); });
 }
 
+/* ----------------------------------------------------------
+ * 학생 한 명 채점 상세 — 문항 탭, 요소별 점수 조정, 감점 사유, AI와 판정 다름
+ * -------------------------------------------------------- */
+
+/** 문항 탭 이름: 문제 묶음이 있으면 3-(1), 없으면 3번 */
+function itemTabLabels(items) {
+  var cnt = {}, seen = {};
+  items.forEach(function (q) { if (q.문제) cnt[q.문제] = (cnt[q.문제] || 0) + 1; });
+  return items.map(function (q) {
+    if (!q.문제) return q.순서 + '번';
+    if (cnt[q.문제] === 1) return q.문제 + '번';
+    seen[q.문제] = (seen[q.문제] || 0) + 1;
+    return q.문제 + '-(' + seen[q.문제] + ')';
+  });
+}
+
+function fmtPt(v) { return String(Math.round(Number(v) * 100) / 100); }
+
+/** 문항 하나의 채점 요소: 루브릭 순서대로 [{el, max, levels, ai:{수준,점수,근거}, value}] */
+function answerElements(q) {
+  var order = [], byEl = {};
+  (q.루브릭 || []).forEach(function (r) {
+    var el = String(r.평가요소 || '').trim();
+    if (!el) return;
+    if (!byEl[el]) { byEl[el] = { el: el, max: 0, levels: [] }; order.push(el); }
+    byEl[el].levels.push({ 수준: r.수준, 점수: Number(r.점수) || 0, 기준: r.기준내용 });
+    byEl[el].max = Math.max(byEl[el].max, Number(r.점수) || 0);
+  });
+
+  // AI 판정: 새 형식(AI요소상세) → 없으면 평가 내용 글에서 읽는다
+  var ai = {}, summary = '';
+  var det = q.AI요소상세;
+  if (det && det.요소) {
+    det.요소.forEach(function (e) { ai[e.평가요소] = { 수준: e.판정수준, 점수: Number(e.점수) || 0, 근거: e.근거 }; });
+    summary = det.총평 || '';
+  } else if (q.AI평가내용 && q.상태 !== 'AI평가실패') {
+    var txt = String(q.AI평가내용);
+    var re = /^\s*\d+\.\s*(.+?)\s+—\s+(.+?)\s+\(([\d.]+)점\)\s*\n\s*([\s\S]*?)(?=\n\s*\d+\.\s|\n\n\[총평\]|$)/gm, m;
+    while ((m = re.exec(txt))) ai[m[1].trim()] = { 수준: m[2].trim(), 점수: Number(m[3]) || 0, 근거: m[4].trim() };
+    var ts = txt.match(/\[총평\]\s*([\s\S]*)$/);
+    if (ts) summary = ts[1].trim();
+  }
+
+  var saved = q.확정요소점수 || null;
+  var list = order.map(function (el) {
+    var e = byEl[el];
+    e.ai = ai[el] && ai[el].수준 !== '(판정 없음)' ? ai[el] : null;
+    if (saved && saved[el] !== undefined) e.value = saved[el];
+    else if (q.확정점수 !== '' && order.length === 1) e.value = Number(q.확정점수);
+    else e.value = e.ai ? e.ai.점수 : '';
+    return e;
+  });
+  if (!list.length) {
+    list = [{ el: '점수', max: Number(q.배점) || 0, levels: [], ai: q.AI예상점수 !== '' ? { 수준: '', 점수: Number(q.AI예상점수), 근거: '' } : null,
+              value: q.확정점수 !== '' ? Number(q.확정점수) : (q.AI예상점수 !== '' ? Number(q.AI예상점수) : ''), single: true }];
+  }
+  return { list: list, summary: summary };
+}
+
+/** 요소 점수로 감점 사유 요약 만들기 */
+function makeDeduction(q, els) {
+  var out = [];
+  els.forEach(function (e) {
+    var v = Number(e.value);
+    if (e.value === '' || isNaN(v) || v >= e.max) return;
+    var lost = fmtPt(e.max - v);
+    var why = '';
+    if (e.ai && Number(e.ai.점수) === v && e.ai.근거) why = e.ai.근거;
+    else {
+      var lv = e.levels.filter(function (l) { return Number(l.점수) === v; })[0];
+      if (lv) why = '[' + lv.수준 + '] ' + lv.기준;
+    }
+    out.push((e.single ? '' : e.el + ' ') + '−' + lost + '점' + (why ? ': ' + why : ''));
+  });
+  return out.length ? out.join('\n') : '감점 없음';
+}
+
+function sourceBadge(src) {
+  if (src === '손글씨인식') return '<span class="badge warn" title="종이 답안지를 AI가 옮겨 적은 글입니다. 답안지와 다를 수 있습니다.">✍ 손글씨 인식 결과</span>';
+  if (src === '교사입력') return '<span class="badge" title="선생님이 대신 입력한 답안입니다.">교사가 입력한 답안</span>';
+  return '<span class="badge ok">⌨ 학생이 직접 작성</span>';
+}
+
 function tvPaintAnswer(d) {
   var evalId = d.평가.평가ID;
   var number = d.학생.번호;
+  var items = d.문항;
+  var labels = itemTabLabels(items);
+  if (TV.ansTab == null || TV.ansTab >= items.length) TV.ansTab = 0;
+  var cur = TV.ansTab;
+  var q = items[cur];
+
+  var chip = function (x) {
+    if (x.확정점수 !== '') return '<span class="ichip conf">' + fmtPt(x.확정점수) + '/' + x.배점 + '점</span>';
+    if (x.AI예상점수 !== '' && x.상태 !== 'AI평가실패') return '<span class="ichip pred">예상 ' + fmtPt(x.AI예상점수) + '/' + x.배점 + '</span>';
+    return '<span class="ichip none">-/' + x.배점 + '</span>';
+  };
+  var predSum = 0;
+  items.forEach(function (x) {
+    if (x.확정점수 !== '') predSum += Number(x.확정점수);
+    else if (x.AI예상점수 !== '') predSum += Number(x.AI예상점수);
+  });
 
   var html =
     '<div class="card">' +
       '<div class="card-head">' +
         '<button class="ghost sm" id="tvBackSub">← 제출 현황</button>' +
         '<div class="spacer"></div>' +
-        '<button class="sm" id="tvPdfOne">PDF 저장·인쇄</button>' +
-        '<button class="sm" id="tvReevalAll">전체 AI 재평가</button>' +
-        '<button class="primary sm" id="tvConfirmAll">남은 문항 AI 점수로 확정</button>' +
+        '<button class="sm" id="tvPrevTop">◀ 이전 학생</button>' +
+        '<button class="sm" id="tvNextTop">다음 학생 ▶</button>' +
       '</div>' +
-      '<h2>' + esc(number) + '번 ' + esc(d.학생.이름) + '</h2>' +
+      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+        '<h2 style="margin:0">' + esc(number) + '번 ' + esc(d.학생.이름) + ' 채점 상세</h2>' +
+        '<span class="badge info" style="font-size:13px">총점 ' + (d.확정합 === '' ? '-' : fmtPt(d.확정합)) + '점 / ' + d.평가.총배점 + '점</span>' +
+        (d.확정문항수 < d.문항수 ? '<span class="badge warn">예상 합계 ' + fmtPt(predSum) + '점 · 확정 ' + d.확정문항수 + '/' + d.문항수 + '문항</span>' : '<span class="badge ok">모두 확정</span>') +
+      '</div>' +
       '<div class="card-sub mt">' + esc(d.평가.평가명) + ' · 제출 ' + esc(fmtDate(d.학생.제출시각)) + '</div>' +
-      '<div class="tiles mt">' +
-        tile('확정 점수', (d.확정합 === '' ? '-' : d.확정합), '/ ' + d.평가.총배점) +
-        tile('AI 예상 합계', d.AI예상합, '/ ' + d.평가.총배점) +
-        tile('확정 문항', d.확정문항수 + ' / ' + d.문항수, '') +
+      '<div class="itabs mt"><span class="small muted" style="font-weight:600">문항 전환</span>' +
+        items.map(function (x, i) {
+          return '<button class="itab' + (i === cur ? ' on' : '') + '" data-itab="' + i + '">' + esc(labels[i]) + ' ' + chip(x) + '</button>';
+        }).join('') +
+      '</div>' +
+      '<div class="btn-row mt" style="justify-content:flex-end">' +
+        '<button class="ghost sm" id="tvPdfOne">PDF 저장·인쇄</button>' +
+        '<button class="ghost sm" id="tvReevalAll">전체 AI 재평가</button>' +
+        '<button class="sm" id="tvConfirmAll">남은 문항 AI 점수로 확정</button>' +
       '</div>' +
     '</div>';
+
+  if (String(d.평가.지문 || '').trim()) {
+    html += '<details class="card"><summary style="cursor:pointer;font-weight:600">' + esc(d.평가.지문제목 || '공통 지문') + ' 보기</summary>' +
+      '<div class="prose small mt">' + esc(d.평가.지문) + '</div></details>';
+  }
+
+  if (q) {
+    var lab = esc(labels[cur]);
+    var teacherItem = q.교사채점 === '예';
+    var E = answerElements(q);
+    var els = E.list;
+
+    // 1. 문제 · 학생 답안 · 모범 답안
+    var rubricHtml = '';
+    (q.루브릭 || []).forEach(function (r, i, arr) {
+      if (i === 0 || arr[i - 1].평가요소 !== r.평가요소) rubricHtml += '<div class="rubric-item"><b>' + esc(r.평가요소) + '</b></div>';
+      rubricHtml += '<div class="rubric-item"><span class="lv">[' + esc(r.수준) + '] ' + esc(r.기준내용) + '</span> — ' + esc(r.점수) + '점' +
+        (r.수준예시 ? '<div class="hint">예: ' + esc(r.수준예시) + '</div>' : '') + '</div>';
+    });
+    html +=
+      '<div class="card">' +
+        '<div class="card-head"><span class="badge info">' + lab + '</span>' +
+          '<span class="badge">' + esc(q.유형) + ' · ' + esc(q.배점) + '점</span>' +
+          (teacherItem ? '<span class="badge warn">교사 직접 채점</span>' : '') +
+          '<div class="spacer"></div>' + statusBadge(q.상태) + '</div>' +
+        '<div class="sbox"><div class="sbox-h">📋 ' + lab + ' 문제</div>' +
+          (String(q.문항지문 || '').trim() ? '<div class="sbox-b prose small muted">' + esc(q.문항지문) + '</div>' : '') +
+          '<div class="sbox-b prose small">' + esc(q.문항) + '</div></div>' +
+        '<div class="sbox mt"><div class="sbox-h">✏️ 학생 답안 <span class="spacer"></span>' + sourceBadge(q.제출방식) + '</div>' +
+          '<div class="sbox-b prose">' + esc(q.답안 || '') + '</div>' +
+          (q.제출방식 === '손글씨인식' ? '<div class="hint" style="margin:6px 2px 0">종이 답안지를 AI가 옮겨 적은 글입니다. 점수가 이상하면 답안지 원본과 비교해 보세요.</div>' : '') +
+        '</div>' +
+        '<div class="sbox mt"><div class="sbox-h">🎯 ' + lab + ' 모범 답안 <span class="spacer"></span><span class="badge">배점 ' + esc(q.배점) + '점</span></div>' +
+          '<div class="sbox-b prose small' + (q.예시답안 ? '' : ' muted') + '">' + esc(q.예시답안 || '등록된 예시 답안이 없습니다.') + '</div></div>' +
+        (String(q.채점유의사항 || '').trim()
+          ? '<div class="sbox mt"><div class="sbox-h">⚠️ 채점 유의사항</div><div class="sbox-b prose small">' + esc(q.채점유의사항) + '</div></div>' : '') +
+        '<details class="mt"><summary class="small" style="cursor:pointer">루브릭 전체 보기</summary><div class="mt">' +
+          (rubricHtml || '<div class="muted small">등록된 루브릭이 없습니다.</div>') + '</div></details>' +
+      '</div>';
+
+    // 2. 채점 요소별 점수 조정
+    var aiHead = '';
+    if (teacherItem) aiHead = '<div class="notice warn">선생님이 직접 채점하는 문항입니다. AI는 채점하지 않습니다. 답안지를 보고 요소별 점수를 넣으세요.</div>';
+    else if (q.상태 === 'AI평가실패') aiHead = '<div class="notice bad" style="white-space:pre-wrap">' + esc(q.AI평가내용 || 'AI 평가에 실패했습니다.') + '</div>';
+    else if (!E.summary && q.AI예상점수 === '') aiHead = '<div class="notice info">아직 AI 평가 결과가 없습니다. 직접 점수를 넣거나 [AI 재평가]를 누르세요.</div>';
+    html +=
+      '<div class="card">' +
+        '<div class="card-head"><h2 style="font-size:16px">● ' + lab + ' 채점 요소별 점수 조정</h2>' +
+          (q.AI모델 && !teacherItem ? '<span class="badge" style="font-weight:500">' + esc(q.AI모델) + '</span>' : '') +
+          '<div class="spacer"></div><b style="color:var(--accent)">문항 점수: <span id="elSum">-</span> / ' + esc(q.배점) + '점</b></div>' +
+        aiHead +
+        (E.summary ? '<div class="small mb"><b>AI 총평</b> · ' + esc(E.summary) + '</div>' : '') +
+        els.map(function (e, i) {
+          var crit = '';
+          if (e.ai) {
+            var lv = e.levels.filter(function (l) { return l.수준 === e.ai.수준; })[0];
+            crit = lv ? lv.기준 : '';
+          }
+          return '<div class="elrow">' +
+            '<div class="elrow-main">' +
+              '<div class="elrow-t">채점 요소 ' + (i + 1) + ': ' + esc(e.el) +
+                (e.ai ? ' <span class="badge info" style="font-weight:500">AI 판정 ' + (e.ai.수준 ? esc(e.ai.수준) + ' · ' : '') + fmtPt(e.ai.점수) + '점</span>'
+                      : (teacherItem ? '' : ' <span class="badge">AI 판정 없음</span>')) + '</div>' +
+              (crit ? '<div class="small muted">' + esc(crit) + '</div>' : '') +
+              (e.ai && e.ai.근거 ? '<div class="elrow-why"><b>이 점수를 준 까닭</b> ' + esc(e.ai.근거) + '</div>' : '') +
+              (e.levels.length ? '<div class="lvbtns">' + e.levels.map(function (l) {
+                return '<button class="ghost sm" data-lv="' + i + '" data-v="' + l.점수 + '" title="' + esc(l.기준) + '">' + esc(l.수준) + ' ' + l.점수 + '점</button>';
+              }).join('') + '</div>' : '') +
+            '</div>' +
+            '<div class="elrow-in"><input type="number" class="elv" data-e="' + i + '" min="0" max="' + e.max + '" step="0.5" value="' + esc(e.value) + '">' +
+              '<span class="small muted"> / ' + fmtPt(e.max) + '점</span></div>' +
+          '</div>';
+        }).join('') +
+      '</div>';
+
+    // 3. 감점 사유 요약
+    html +=
+      '<div class="card dedu">' +
+        '<div class="card-head"><h2 style="font-size:16px">🔍 ' + lab + ' 감점 사유 요약</h2><div class="spacer"></div>' +
+          '<button class="ghost sm" id="dedRegen">점수대로 다시 만들기</button></div>' +
+        '<textarea id="dedText" style="min-height:80px" placeholder="감점 없음"></textarea>' +
+        '<div class="hint">요소 점수를 바꾸면 자동으로 다시 적힙니다. 직접 고치면 그대로 둡니다. 확정하면 결과 PDF에 들어갑니다.</div>' +
+      '</div>';
+
+    // 4. AI와 판정이 다름
+    var hasAi = !teacherItem && q.상태 !== 'AI평가실패' && (q.AI평가내용 || E.summary);
+    if (hasAi) {
+      html +=
+        '<div class="card"><div class="note-box' + (q.판정다름 ? ' on' : '') + '" id="nb-' + esc(q.답안ID) + '" style="margin:0">' +
+          '<label class="check" style="margin:0 0 6px"><input type="checkbox" id="df-' + esc(q.답안ID) + '"' + (q.판정다름 ? ' checked' : '') + '> ' +
+            '<b>AI와 판정이 다름</b></label>' +
+          '<textarea id="nt-' + esc(q.답안ID) + '" style="min-height:60px" ' +
+            'placeholder="어느 요소를 왜 다르게 봤는지 한 줄로. 예) 근거 요소 — 지문에 없는 근거라 \'하\'로 봄">' + esc(q.교사의견 || '') + '</textarea>' +
+          '<div class="btn-row mt" style="justify-content:space-between;align-items:center">' +
+            '<span class="hint" style="margin:0">요소 점수를 AI와 다르게 바꾸면 자동으로 체크됩니다. 관리자 화면 [AI 점검]에 모입니다.</span>' +
+            '<button class="ghost sm" data-note="' + esc(q.답안ID) + '">의견만 저장</button>' +
+          '</div></div></div>';
+    }
+
+    // 5. 확정 버튼
+    html +=
+      '<div class="card savebar">' +
+        '<span class="small muted">' + (q.확정점수 !== '' ? '확정 ' + fmtPt(q.확정점수) + '점' + (q.확정교사 ? ' · ' + esc(q.확정교사) : '') : '아직 확정 전입니다.') + '</span>' +
+        '<div class="spacer"></div>' +
+        (teacherItem || !q.답안ID ? '' : '<button class="ghost sm" data-re="' + esc(q.답안ID) + '">이 문항만 AI 재평가</button>') +
+        (q.확정점수 === '' ? '' : '<button class="danger sm" data-no="' + esc(q.답안ID) + '">확정 취소</button>') +
+        '<button class="primary" id="elSave">' + (q.확정점수 === '' ? '점수 확정' : '수정 내용 저장') + '</button>' +
+        (cur < items.length - 1 ? '<button class="primary" id="elSaveNext">저장하고 다음 문항 →</button>' : '') +
+      '</div>';
+  }
 
   var fbs = (d.피드백 || []).filter(function (g) { return g.피드백있음 || d.피드백.length > 1; });
   if (fbs.length) {
@@ -1717,135 +1937,20 @@ function tvPaintAnswer(d) {
       }).join('') + '</tbody></table></div></div>';
   }
 
-  if (String(d.평가.지문 || '').trim()) {
-    html +=
-      '<div class="card"><div class="panel">' +
-        '<header>' + esc(d.평가.지문제목 || '지문') + '</header>' +
-        '<div class="body prose small">' + esc(d.평가.지문) + '</div>' +
-      '</div></div>';
-  }
-
-  d.문항.forEach(function (q) {
-    var rubricHtml = '';
-    if (q.루브릭 && q.루브릭.length) {
-      var seen = {};
-      q.루브릭.forEach(function (r) {
-        if (!seen[r.평가요소]) {
-          seen[r.평가요소] = true;
-          rubricHtml += '<div class="rubric-item"><b>' + esc(r.평가요소) + '</b></div>';
-        }
-        rubricHtml += '<div class="rubric-item"><span class="lv">[' + esc(r.수준) + '] ' + esc(r.기준내용) + '</span> — ' + esc(r.점수) + '점' +
-          (r.수준예시 ? '<div class="hint">예: ' + esc(r.수준예시) + '</div>' : '') + '</div>';
-      });
-    } else {
-      rubricHtml = '<div class="prose muted small">등록된 루브릭이 없습니다.</div>';
-    }
-
-    var aiBody;
-    var teacherItem = q.교사채점 === '예';
-    if (teacherItem) {
-      aiBody = '<div class="notice warn">선생님이 직접 채점하는 문항입니다. AI는 채점하지 않습니다. ' +
-               '답안지를 보고 아래에 점수를 넣어 확정하세요.</div>';
-    } else if (q.상태 === 'AI평가실패') {
-      aiBody = '<div class="notice bad" style="white-space:pre-wrap">' +
-               esc(q.AI평가내용 || 'AI 평가에 실패했습니다.') + '</div>' +
-               '<div class="hint">위는 마지막으로 시도했을 때 남은 기록입니다.</div>';
-    } else if (q.AI평가내용) {
-      aiBody = '<div class="prose">' + esc(q.AI평가내용) + '</div>';
-    } else {
-      aiBody = '<div class="prose muted">아직 AI 평가 결과가 없습니다.</div>';
-    }
-
-    var suggested = (q.확정점수 !== '' ? q.확정점수 : (q.AI예상점수 !== '' ? q.AI예상점수 : ''));
-
-    html +=
-      '<div class="card">' +
-        '<div class="card-head">' +
-          '<span class="badge info">' + esc(q.순서) + '번</span>' +
-          (q.문제 ? '<span class="badge">문제 ' + esc(q.문제) + '</span>' : '') +
-          '<span class="badge">' + esc(q.유형) + ' · ' + esc(q.배점) + '점</span>' +
-          (teacherItem ? '<span class="badge warn">교사 직접 채점</span>' : '') +
-          '<div class="spacer"></div>' +
-          statusBadge(q.상태) +
-        '</div>' +
-
-        '<div class="split">' +
-          '<div>' +
-            (String(q.문항지문 || '').trim()
-              ? '<div class="panel mb"><header>이 문항의 지문</header><div class="body prose small">' + esc(q.문항지문) + '</div></div>'
-              : '') +
-            '<div class="panel"><header>문항</header><div class="body prose small">' + esc(q.문항) + '</div></div>' +
-            '<div class="panel mt"><header>학생 답안</header><div class="body prose">' + esc(q.답안) + '</div></div>' +
-            '<div class="panel mt"><header>예시 답안</header>' +
-              '<div class="body prose small' + (q.예시답안 ? '' : ' muted') + '">' +
-                esc(q.예시답안 || '등록된 예시 답안이 없습니다.') + '</div></div>' +
-            '<div class="panel mt"><header>루브릭</header><div class="body">' + rubricHtml + '</div></div>' +
-            (String(q.채점유의사항 || '').trim()
-              ? '<div class="panel mt"><header>채점 유의사항</header><div class="body prose small">' + esc(q.채점유의사항) + '</div></div>'
-              : '') +
-          '</div>' +
-
-          '<div>' +
-            '<div class="panel">' +
-              '<header>AI 평가' +
-                (q.AI모델 ? ' <span class="badge" style="font-weight:500">' + esc(q.AI모델) + '</span>' : '') +
-                '<div class="spacer"></div>' +
-                (teacherItem ? '' : '<button class="ghost sm" data-re="' + esc(q.답안ID) + '">이 문항만 재평가</button>') +
-              '</header>' +
-              '<div class="body">' +
-                (q.AI요소별점수 ? '<div class="small muted mb">' + esc(q.AI요소별점수) + '</div>' : '') +
-                aiBody +
-              '</div>' +
-            '</div>' +
-            '<div class="panel mt">' +
-              '<header>점수 확정</header>' +
-              '<div class="body">' +
-                '<div class="row" style="align-items:flex-end">' +
-                  '<div class="field" style="max-width:160px;margin-bottom:0">' +
-                    '<label>점수 (0 ~ ' + esc(q.배점) + ')</label>' +
-                    '<input type="number" id="sc-' + esc(q.답안ID) + '" min="0" max="' + esc(q.배점) + '" step="0.5" value="' + esc(suggested) + '">' +
-                  '</div>' +
-                  '<div style="flex:0 0 auto">' +
-                    '<div class="btn-row">' +
-                      '<button class="primary sm" data-ok="' + esc(q.답안ID) + '">확정</button>' +
-                      (q.확정점수 === '' ? '' : '<button class="danger sm" data-no="' + esc(q.답안ID) + '">취소</button>') +
-                    '</div>' +
-                  '</div>' +
-                '</div>' +
-                '<div class="hint">AI 예상 ' + (q.AI예상점수 === '' ? '없음' : esc(q.AI예상점수) + '점') +
-                  ' · 현재 확정 ' + (q.확정점수 === '' ? '없음' : esc(q.확정점수) + '점') + '</div>' +
-
-                (q.AI평가내용 && q.상태 !== 'AI평가실패'
-                  ? '<div class="note-box' + (q.판정다름 ? ' on' : '') + '" id="nb-' + esc(q.답안ID) + '">' +
-                      '<label class="check" style="margin:0 0 6px">' +
-                        '<input type="checkbox" id="df-' + esc(q.답안ID) + '"' + (q.판정다름 ? ' checked' : '') + '> ' +
-                        '<b>AI와 판정이 다름</b></label>' +
-                      '<textarea id="nt-' + esc(q.답안ID) + '" style="min-height:60px" ' +
-                        'placeholder="어느 요소를 왜 다르게 봤는지 한 줄로. 예) 근거 요소 — 지문에 없는 근거라 \'하\'로 봄">' +
-                        esc(q.교사의견 || '') + '</textarea>' +
-                      '<div class="btn-row mt" style="justify-content:space-between;align-items:center">' +
-                        '<span class="hint" style="margin:0">확정할 때 함께 저장됩니다. 관리자 화면 [AI 점검]에 모입니다.</span>' +
-                        '<button class="ghost sm" data-note="' + esc(q.답안ID) + '">의견만 저장</button>' +
-                      '</div>' +
-                    '</div>'
-                  : '') +
-              '</div>' +
-            '</div>' +
-          '</div>' +
-        '</div>' +
-      '</div>';
-  });
-
   html += '<div class="card" id="tvStuNav"></div>';
   tvBody(html);
   tvPaintStudentNav(evalId, number);
 
+  // 위쪽 이전·다음 학생 버튼은 아래 버튼을 그대로 누른다
+  on('tvPrevTop', 'click', function () { var b = $('tvPrevStu'); if (b) b.click(); else toast('이전 학생이 없습니다.'); });
+  on('tvNextTop', 'click', function () { var b = $('tvNextStu'); if (b) b.click(); else toast('다음 학생이 없습니다.'); });
   on('tvBackSub', 'click', function () { tvSubmissions(TV.evalId); });
-
   on('tvPdfOne', 'click', function () { savePdf(evalId, number); });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-itab]'), function (el) {
+    el.addEventListener('click', function () { TV.ansTab = Number(el.getAttribute('data-itab')); tvPaintAnswer(d); });
+  });
 
-  var noteCount = d.문항.filter(function (q) { return q.확정점수 === '' && (q.판정다름 || q.교사의견); }).length;
-
+  var noteCount = items.filter(function (x) { return x.확정점수 === '' && (x.판정다름 || x.교사의견); }).length;
   on('tvReevalAll', 'click', function () {
     var go = function () {
       busy(true);
@@ -1860,30 +1965,6 @@ function tvPaintAnswer(d) {
       [{ label: '취소', onClick: closeModal },
        { label: '다시 평가', kind: 'primary', onClick: function () { closeModal(); go(); } }]);
   });
-
-  // 점수를 AI 예상과 다르게 고치면 "판정이 다름"을 미리 체크해 둔다
-  d.문항.forEach(function (q) {
-    if (!q.답안ID) return;
-    on('sc-' + q.답안ID, 'input', function () {
-      var box = $('df-' + q.답안ID);
-      if (!box || q.AI예상점수 === '') return;
-      var v = val('sc-' + q.답안ID);
-      if (v !== '' && Number(v) !== Number(q.AI예상점수)) box.checked = true;
-      paintNoteBox(q.답안ID);
-    });
-    on('df-' + q.답안ID, 'change', function () { paintNoteBox(q.답안ID); });
-  });
-
-  Array.prototype.forEach.call(document.querySelectorAll('[data-note]'), function (el) {
-    el.addEventListener('click', function () {
-      var id = el.getAttribute('data-note');
-      busy(true);
-      call('teacherSaveNote', S.token, id, $('df-' + id).checked, val('nt-' + id))
-        .then(function () { busy(false); toast('의견을 저장했습니다.'); tvAnswer(evalId, number); })
-        .catch(function (err) { busy(false); toast(errMsg(err), true); });
-    });
-  });
-
   on('tvConfirmAll', 'click', function () {
     busy(true);
     call('teacherConfirmAllFromAi', S.token, evalId, number)
@@ -1895,6 +1976,76 @@ function tvPaintAnswer(d) {
       .catch(function (err) { busy(false); toast(errMsg(err), true); });
   });
 
+  if (!q) return;
+  var els2 = answerElements(q).list;
+  var ded = $('dedText');
+  var dedDirty = false;
+  var aiDiffers = function () {
+    return els2.some(function (e) { return e.ai && e.value !== '' && Number(e.value) !== Number(e.ai.점수); });
+  };
+  var refresh = function (fromUser) {
+    var sum = 0, ok = true;
+    els2.forEach(function (e) { if (e.value === '' || isNaN(Number(e.value))) ok = false; else sum += Number(e.value); });
+    $('elSum').textContent = ok ? fmtPt(sum) : '-';
+    if (!dedDirty) ded.value = makeDeduction(q, els2);
+    var box = $('df-' + q.답안ID);
+    if (fromUser && box && aiDiffers()) { box.checked = true; paintNoteBox(q.답안ID); }
+  };
+  ded.value = q.감점사유 || makeDeduction(q, els2);
+  dedDirty = !!q.감점사유 && q.감점사유 !== makeDeduction(q, els2);
+  ded.addEventListener('input', function () { dedDirty = true; });
+  on('dedRegen', 'click', function () { dedDirty = false; refresh(false); });
+  Array.prototype.forEach.call(document.querySelectorAll('.elv'), function (el) {
+    el.addEventListener('input', function () { els2[Number(el.getAttribute('data-e'))].value = el.value; refresh(true); });
+  });
+  Array.prototype.forEach.call(document.querySelectorAll('[data-lv]'), function (b) {
+    b.addEventListener('click', function () {
+      var i = Number(b.getAttribute('data-lv'));
+      var inp = document.querySelector('.elv[data-e="' + i + '"]');
+      inp.value = b.getAttribute('data-v');
+      els2[i].value = inp.value;
+      refresh(true);
+    });
+  });
+  on('df-' + q.답안ID, 'change', function () { paintNoteBox(q.답안ID); });
+  refresh(false);
+
+  var save = function (goNext) {
+    var box = $('df-' + q.답안ID);
+    var differs = box ? box.checked : null;
+    var note = box ? val('nt-' + q.답안ID).trim() : '';
+    if (differs && !note) {
+      toast('"AI와 판정이 다름"에 체크했다면 이유를 한 줄 적어 주세요.', true);
+      var nt = $('nt-' + q.답안ID); if (nt) nt.focus();
+      return;
+    }
+    var bad = els2.filter(function (e) { return e.value === '' || isNaN(Number(e.value)); })[0];
+    if (bad) { toast('"' + bad.el + '" 점수를 넣어 주세요.', true); return; }
+    var elemScores = null, score = '';
+    if (els2.length === 1 && els2[0].single) score = els2[0].value;
+    else { elemScores = {}; els2.forEach(function (e) { elemScores[e.el] = Number(e.value); }); }
+    busy(true);
+    call('teacherConfirmScore', S.token, q.답안ID, score, differs, note, elemScores, ded.value.trim())
+      .then(function () {
+        busy(false);
+        toast('확정했습니다.');
+        if (goNext) TV.ansTab = cur + 1;
+        tvAnswer(evalId, number);
+      })
+      .catch(function (err) { busy(false); toast(errMsg(err), true); });
+  };
+  on('elSave', 'click', function () { save(false); });
+  on('elSaveNext', 'click', function () { save(true); });
+
+  Array.prototype.forEach.call(document.querySelectorAll('[data-note]'), function (el) {
+    el.addEventListener('click', function () {
+      var id = el.getAttribute('data-note');
+      busy(true);
+      call('teacherSaveNote', S.token, id, $('df-' + id).checked, val('nt-' + id))
+        .then(function () { busy(false); toast('의견을 저장했습니다.'); tvAnswer(evalId, number); })
+        .catch(function (err) { busy(false); toast(errMsg(err), true); });
+    });
+  });
   Array.prototype.forEach.call(document.querySelectorAll('[data-re]'), function (el) {
     el.addEventListener('click', function () {
       var id = el.getAttribute('data-re');
@@ -1904,33 +2055,13 @@ function tvPaintAnswer(d) {
           .then(function () { busy(false); toast('다시 평가했습니다.'); tvAnswer(evalId, number); })
           .catch(function (err) { busy(false); toast(errMsg(err), true); });
       };
-      var q = d.문항.filter(function (x) { return x.답안ID === id; })[0];
-      if (!q || !(q.판정다름 || q.교사의견)) { go(); return; }
+      if (!(q.판정다름 || q.교사의견)) { go(); return; }
       modal('다시 평가할까요?',
         '<p class="small">이 문항에 남긴 의견이 지워집니다. 새 AI 판정과 짝이 맞지 않게 되기 때문입니다.</p>',
         [{ label: '취소', onClick: closeModal },
          { label: '다시 평가', kind: 'primary', onClick: function () { closeModal(); go(); } }]);
     });
   });
-
-  Array.prototype.forEach.call(document.querySelectorAll('[data-ok]'), function (el) {
-    el.addEventListener('click', function () {
-      var id = el.getAttribute('data-ok');
-      var box = $('df-' + id);
-      var differs = box ? box.checked : null;
-      var note = box ? val('nt-' + id).trim() : '';
-      if (differs && !note) {
-        toast('"AI와 판정이 다름"에 체크했다면 이유를 한 줄 적어 주세요.', true);
-        var nt = $('nt-' + id); if (nt) nt.focus();
-        return;
-      }
-      busy(true);
-      call('teacherConfirmScore', S.token, id, val('sc-' + id), differs, note)
-        .then(function () { busy(false); toast('확정했습니다.'); tvAnswer(evalId, number); })
-        .catch(function (err) { busy(false); toast(errMsg(err), true); });
-    });
-  });
-
   Array.prototype.forEach.call(document.querySelectorAll('[data-no]'), function (el) {
     el.addEventListener('click', function () {
       busy(true);
