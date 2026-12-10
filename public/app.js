@@ -1833,7 +1833,7 @@ function tvPaintAnswer(d) {
         (r.수준예시 ? '<div class="hint">예: ' + esc(r.수준예시) + '</div>' : '') + '</div>';
     });
     html +=
-      '<div class="card">' +
+      '<div class="card" id="itemTop" style="scroll-margin-top:84px">' +
         '<div class="card-head"><span class="badge info">' + lab + '</span>' +
           '<span class="badge">' + esc(q.유형) + ' · ' + esc(q.배점) + '점</span>' +
           (teacherItem ? '<span class="badge warn">교사 직접 채점</span>' : '') +
@@ -1941,6 +1941,13 @@ function tvPaintAnswer(d) {
   tvBody(html);
   tvPaintStudentNav(evalId, number);
 
+  // [저장하고 다음 문항] 뒤에는 새 문항의 맨 위가 보이게 옮긴다
+  if (TV.scrollItem) {
+    TV.scrollItem = false;
+    var top = $('itemTop');
+    if (top) setTimeout(function () { top.scrollIntoView({ behavior: 'smooth', block: 'start' }); }, 30);
+  }
+
   // 위쪽 이전·다음 학생 버튼은 아래 버튼을 그대로 누른다
   on('tvPrevTop', 'click', function () { var b = $('tvPrevStu'); if (b) b.click(); else toast('이전 학생이 없습니다.'); });
   on('tvNextTop', 'click', function () { var b = $('tvNextStu'); if (b) b.click(); else toast('다음 학생이 없습니다.'); });
@@ -2029,7 +2036,7 @@ function tvPaintAnswer(d) {
       .then(function () {
         busy(false);
         toast('확정했습니다.');
-        if (goNext) TV.ansTab = cur + 1;
+        if (goNext) { TV.ansTab = cur + 1; TV.scrollItem = true; }
         tvAnswer(evalId, number);
       })
       .catch(function (err) { busy(false); toast(errMsg(err), true); });
