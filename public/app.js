@@ -1644,7 +1644,8 @@ function tvRunBatch(evalId) {
  * 학생 한 명의 전 문항 채점
  * -------------------------------------------------------- */
 function tvAnswer(evalId, number) {
-  if (TV.ansEval !== evalId) { TV.ansEval = evalId; TV.ansTab = 0; }
+  // 다른 평가나 다른 학생으로 가면 첫 문항부터 (같은 학생을 다시 그릴 때는 보던 문항 유지)
+  if (TV.ansEval !== evalId || String(TV.ansNum) !== String(number)) { TV.ansEval = evalId; TV.ansNum = number; TV.ansTab = 0; TV.scrollItem = false; }
   TV.evalId = evalId;
   TV.number = number;
   loadView('tv:ans:' + evalId + ':' + number, 'teacherGetStudentAnswers',
