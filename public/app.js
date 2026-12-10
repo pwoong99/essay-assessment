@@ -1125,9 +1125,16 @@ function tvPaintProxy(f) {
         busy(false);
         usedOcr = true;
         boxes.forEach(function (b) {
-          var t = r.답안[b.getAttribute('data-q')];
+          var qid = b.getAttribute('data-q');
+          var t = r.답안[qid];
           if (t != null && t !== '') b.value = t;
           count(b);
+          var c = $('pxc-' + qid);
+          if (c) {
+            var old = c.parentNode.querySelector('.outside');
+            if (old) old.remove();
+            c.insertAdjacentHTML('afterend', outsideHtml((r.칸밖 || {})[qid]));
+          }
         });
         var notes = r.확인할점 || [];
         $('pxNotes').innerHTML = notes.length
@@ -1489,7 +1496,8 @@ function tvBulkEdit(i) {
     html += '<div class="field mt"><label>' + esc(q.순서) + '번' + (q.문제 ? ' <span class="muted small">(문제 ' + esc(q.문제) + ')</span>' : '') +
       ' <span class="muted small">' + esc(q.배점) + '점' + (q.교사채점 === '예' ? ' · 교사 직접 채점' : '') + '</span></label>' +
       '<div class="small muted" style="margin-bottom:6px;white-space:pre-wrap">' + esc(String(q.문항 || '').slice(0, 200)) + '</div>' +
-      '<textarea data-bkq="' + esc(q.문항ID) + '" style="min-height:90px">' + esc(t) + '</textarea></div>';
+      '<textarea data-bkq="' + esc(q.문항ID) + '" style="min-height:90px">' + esc(t) + '</textarea>' +
+      outsideHtml(c.res && c.res.칸밖 ? c.res.칸밖[q.문항ID] : null) + '</div>';
   });
   html += '</div>';
   $('bkEdit').innerHTML = html;
@@ -1567,6 +1575,15 @@ function tvBulkSend() {
          }
        });
      } }]);
+}
+
+/** 칸 밖 글씨 안내 (넣은 글 / 뺀 글) */
+function outsideHtml(o) {
+  if (!o || (!o.포함 && !o.제외)) return '';
+  return '<div class="outside">' +
+    (o.포함 ? '<div><b>칸 밖에서 답에 넣은 글</b> ' + esc(o.포함) + '</div>' : '') +
+    (o.제외 ? '<div class="ex"><b>낙서로 보고 뺀 글</b> ' + esc(o.제외) + ' <span class="muted">— 답이면 위 칸에 직접 넣어 주세요.</span></div>' : '') +
+  '</div>';
 }
 
 /** 답안지 파일 → base64. 사진은 긴 변 2000px JPEG로 줄여 보낸다 */
@@ -1718,7 +1735,7 @@ function answerElements(q) {
   var ai = {}, summary = '';
   var det = q.AI요소상세;
   if (det && det.요소) {
-    det.요소.forEach(function (e) { ai[e.평가요소] = { 수준: e.판정수준, 점수: Number(e.점수) || 0, 근거: e.근거 }; });
+    det.요소.forEach(function (e) { ai[e.평가요소] = { 수준: e.판정수준, 점수: Number(e.점수) || 0, 근거: e.근거, 뜻: e.답의뜻 || '', 확인: !!e.확인필요 }; });
     summary = det.총평 || '';
   } else if (q.AI평가내용 && q.상태 !== 'AI평가실패') {
     var txt = String(q.AI평가내용);
@@ -1808,7 +1825,9 @@ function tvPaintAnswer(d) {
       '</div>' +
       '<div class="itabs" style="margin-top:8px"><span class="small muted" style="font-weight:600">문항 전환</span>' +
         items.map(function (x, i) {
-          return '<button class="itab' + (i === cur ? ' on' : '') + '" data-itab="' + i + '">' + esc(labels[i]) + ' ' + chip(x) + '</button>';
+          var warnMark = x.확정점수 === '' && x.AI요소상세 && (x.AI요소상세.요소 || []).some(function (e) { return e.확인필요; });
+          return '<button class="itab' + (i === cur ? ' on' : '') + '" data-itab="' + i + '"' + (warnMark ? ' title="AI가 확인 필요로 표시한 요소가 있습니다"' : '') + '>' +
+            (warnMark ? '<span style="color:#d64545">⚠</span> ' : '') + esc(labels[i]) + ' ' + chip(x) + '</button>';
         }).join('') +
       '</div>' +
     '</div>';
@@ -1873,9 +1892,11 @@ function tvPaintAnswer(d) {
           return '<div class="elrow">' +
             '<div class="elrow-main">' +
               '<div class="elrow-t">채점 요소 ' + (i + 1) + ': ' + esc(e.el) +
+                (e.ai && e.ai.확인 && q.확정점수 === '' ? ' <span class="badge bad" title="AI가 수준 판단이 애매하다고 표시했습니다. 먼저 확인하세요.">⚠ 확인 필요</span>' : '') +
                 (e.ai ? ' <span class="badge info" style="font-weight:500">AI 판정 ' + (e.ai.수준 ? esc(e.ai.수준) + ' · ' : '') + fmtPt(e.ai.점수) + '점</span>'
                       : (teacherItem ? '' : ' <span class="badge">AI 판정 없음</span>')) + '</div>' +
               (crit ? '<div class="small muted">' + esc(crit) + '</div>' : '') +
+              (e.ai && e.ai.뜻 ? '<div class="elrow-mean"><b>AI가 이해한 학생 답</b> ' + esc(e.ai.뜻) + '</div>' : '') +
               (e.ai && e.ai.근거 ? '<div class="elrow-why"><b>이 점수를 준 까닭</b> ' + esc(e.ai.근거) + '</div>' : '') +
               (e.levels.length ? '<div class="lvbtns">' + e.levels.map(function (l) {
                 return '<button class="ghost sm" data-lv="' + i + '" data-v="' + l.점수 + '" title="' + esc(l.기준) + '">' + esc(l.수준) + ' ' + l.점수 + '점</button>';
@@ -3711,6 +3732,8 @@ function avSettings() {
             '학생이 제출하면 바로 AI 채점 <span class="muted small">(끄면 선생님이 [우리 반 일괄 채점]으로 묶어서 채점)</span></label>' +
           '<label class="check"><input type="checkbox" id="grSummary"' + (d.grading.summary ? ' checked' : '') + '> ' +
             '문항마다 한 문장 총평 쓰기 <span class="muted small">(끄면 출력 토큰이 더 줄어듭니다)</span></label>' +
+          '<label class="check"><input type="checkbox" id="grThink"' + (d.grading.thinking ? ' checked' : '') + '> ' +
+            '깊게 생각하고 채점하기 <span class="muted small">(기본 끔. 켜면 AI가 채점 전에 더 오래 따져 봅니다. 정확도는 오르지만 시간과 비용이 늘어납니다)</span></label>' +
           '<div class="row mt" style="align-items:flex-end">' +
             '<div class="field" style="max-width:180px;margin-bottom:0"><label>일괄 채점 묶음 크기</label>' +
               '<input type="number" id="grSize" min="1" max="10" step="1" value="' + esc(d.grading.batchSize) + '"></div>' +
@@ -3905,11 +3928,11 @@ function avSettings() {
 
       on('grSave', 'click', function () {
         busy(true);
-        call('adminSaveGradingSettings', S.token, $('grAuto').checked, val('grSize'), $('grSummary').checked)
+        call('adminSaveGradingSettings', S.token, $('grAuto').checked, val('grSize'), $('grSummary').checked, $('grThink').checked)
           .then(function (r) {
             busy(false);
             var g = r.grading;
-            toast('저장했습니다. 자동 채점 ' + (g.autoEval ? '켬' : '끔') + ' · ' + g.batchSize + '명씩 · 총평 ' + (g.summary ? '켬' : '끔'));
+            toast('저장했습니다. 자동 채점 ' + (g.autoEval ? '켬' : '끔') + ' · ' + g.batchSize + '명씩 · 총평 ' + (g.summary ? '켬' : '끔') + ' · 깊게 생각 ' + (g.thinking ? '켬' : '끔'));
           })
           .catch(function (e) { busy(false); toast(errMsg(e), true); });
       });

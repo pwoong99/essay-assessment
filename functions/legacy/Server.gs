@@ -23,11 +23,12 @@
 var APP_INFO = {
   이름: '서·논술형 평가 보조 시스템',
   만든이: '푸르이든',
-  버전: '2.46'
+  버전: '2.56'
 };
 
 /** 변경 기록 (최신이 위). 날짜를 모르는 예전 기록은 비워 둔다. */
 var CHANGELOG = [
+  { 버전: '2.56', 날짜: '2026-12-10', 구분: '구조', 내용: '손글씨 읽기 개선(칸 밖 글씨 인정 규칙, 문항 자료·채점 요소·예시 답안 맥락 제공과 맞춰 읽기 금지, 칸 밖에서 넣은 글·뺀 글 따로 표시, 고해상도) · 채점 개선(학생 답의 뜻을 먼저 쓰고 판단, 핵심어만으로 인정 금지 규칙, 확인 필요 표시) · 설정에 깊게 생각하고 채점하기(기본 끔)' },
   { 버전: '2.46', 날짜: '2026-12-10', 구분: '수정', 내용: '다른 학생으로 넘어가면 첫 문항부터 보이게 함' },
   { 버전: '2.45', 날짜: '2026-12-10', 구분: '수정', 내용: '교사·관리자 화면을 촘촘하게(글자·여백 축소), 학급 보기를 상단 바로 이동, 채점 상세 머리·감점 사유 칸 합침' },
   { 버전: '2.44', 날짜: '2026-12-10', 구분: '수정', 내용: '[저장하고 다음 문항]을 누르면 다음 문항의 맨 위가 보이게 화면 이동' },
@@ -115,6 +116,7 @@ function getGradingSettings_() {
   return {
     autoEval: PROP.getProperty('AUTO_EVAL') === 'on',     // 기본: 끔
     batchSize: size,
+    thinking: PROP.getProperty('AI_THINKING') === 'on',   // 기본: 끔 (모델 기본값대로)
     summary: PROP.getProperty('AI_SUMMARY') !== 'off'     // 기본: 켬 (한 문장)
   };
 }
@@ -1636,7 +1638,7 @@ function adminSaveSettings(token, apiKey, model, fallbackModel) {
 }
 
 /** 채점 방식 설정 저장: 제출 즉시 자동 채점, 묶음 크기, 총평 */
-function adminSaveGradingSettings(token, autoEval, batchSize, summary) {
+function adminSaveGradingSettings(token, autoEval, batchSize, summary, thinking) {
   requireAdmin_(token);
   var size = Math.round(Number(batchSize));
   if (isNaN(size) || size < 1 || size > MAX_BATCH_SIZE) {
@@ -1645,6 +1647,7 @@ function adminSaveGradingSettings(token, autoEval, batchSize, summary) {
   PROP.setProperty('AUTO_EVAL', autoEval ? 'on' : 'off');
   PROP.setProperty('BATCH_SIZE', String(size));
   PROP.setProperty('AI_SUMMARY', summary ? 'on' : 'off');
+  if (thinking !== undefined && thinking !== null) PROP.setProperty('AI_THINKING', thinking ? 'on' : 'off');
   return { ok: true, grading: getGradingSettings_() };
 }
 

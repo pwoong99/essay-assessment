@@ -231,19 +231,35 @@ function teacherExportPdf(token, evalId, number) {
  * 채점 — fetch 를 쓰는 비동기 판
  * ========================================================== */
 
+/**
+ * 생각하기(thinking)를 켰을 때 모델에 맞는 설정. 모르는 모델이면 보내지 않는다.
+ *   Gemini 3.x → thinkingLevel high, Gemini 2.5 → thinkingBudget -1(필요한 만큼)
+ */
+function thinkingConfigFor_(model) {
+  var m = String(model || '').toLowerCase();
+  if (/^gemini-3/.test(m)) return { thinkingLevel: 'high' };
+  if (/^gemini-2\.5/.test(m)) return { thinkingBudget: -1 };
+  return null;
+}
+
 async function callGemini_(prompt, opts) {
   opts = opts || {};
   var retries = opts.retries === undefined ? 0 : opts.retries;
 
   var key = getGeminiKey_();
-  var body = JSON.stringify({
-    contents: [{ role: 'user', parts: opts.parts || [{ text: prompt }] }],
-    generationConfig: {
+  // 모델마다 추가 설정(생각하기·이미지 해상도)이 다를 수 있어 본문을 모델별로 만든다
+  var bodyFor = function (model, plain) {
+    var gc = {
       temperature: 0,
       responseMimeType: 'application/json',
       responseSchema: opts.schema || responseSchema_()
+    };
+    if (!plain) {
+      if (opts.thinking) { var tc = thinkingConfigFor_(model); if (tc) gc.thinkingConfig = tc; }
+      if (opts.highRes && /^gemini-(2\.5|3)/i.test(model)) gc.mediaResolution = 'MEDIA_RESOLUTION_HIGH';
     }
-  });
+    return JSON.stringify({ contents: [{ role: 'user', parts: opts.parts || [{ text: prompt }] }], generationConfig: gc });
+  };
 
   var waits = [];
   for (var w = 0; w < retries; w++) waits.push(3000 * (w + 1));
@@ -257,16 +273,25 @@ async function callGemini_(prompt, opts) {
     var model = models[i];
     var url = GEMINI_ENDPOINT + encodeURIComponent(model) + ':generateContent';
 
+    var plain = false;
     for (var m = 0; m < modes.length; m++) {
       var mode = modes[m];
       for (var attempt = 0; attempt <= waits.length; attempt++) {
         var res = await __fetch(url, {
           method: 'POST',
           headers: Object.assign({ 'Content-Type': 'application/json' }, authHeaders_(mode, key)),
-          body: body
+          body: bodyFor(model, plain)
         });
         lastCode = res.status;
         var text = res.text;
+
+        // 이 모델이 생각하기·해상도 설정을 모르면 그 설정만 빼고 다시 보낸다
+        if (lastCode === 400 && !plain && (opts.thinking || opts.highRes) &&
+            /thinking|media_?resolution|mediaResolution/i.test(String(text))) {
+          plain = true;
+          attempt--;
+          continue;
+        }
 
         if (lastCode === 200) {
           PROP.setProperty('GEMINI_AUTH_MODE', mode);
@@ -388,7 +413,7 @@ async function evaluateGroup_(evalId, students, opts) {
   LAST_MODEL_USED = '';
   var result;
   try {
-    result = await callGemini_(prompt, { retries: opts.retries || 0, schema: batchSchema_(withSummary) });
+    result = await callGemini_(prompt, { retries: opts.retries || 0, schema: batchSchema_(withSummary), thinking: getGradingSettings_().thinking });
   } catch (err) {
     markFailed_(sh, freshRows_(allRows), err.message, getGeminiModel_());
     await __flush();
@@ -784,6 +809,12 @@ function proxyItems_(token, evalId) {
     items: itemsOfEvaluation_(evalId).map(function (q) {
       return { 문항ID: q['문항ID'], 순서: q['순서'], 문항: q['문항'], 배점: q['배점'], 문제: q['문제'],
                교사채점: q['교사채점'], 글자수제한: itemLimit_(q) };
+    }),
+    // 읽기 단계에만 쓰는 맥락 (화면에는 보내지 않음)
+    context: itemsOfEvaluation_(evalId).map(function (q) {
+      var els = [];
+      (q['루브릭'] || []).forEach(function (r) { var el = String(r['평가요소'] || '').trim(); if (el && els.indexOf(el) < 0) els.push(el); });
+      return { 순서: q['순서'], 문제: q['문제'], 자료: String(q['문항지문'] || ''), 예시답안: String(q['예시답안'] || ''), 요소: els };
     })
   };
 }
@@ -828,10 +859,13 @@ function proxyReadSchema_() {
           type: 'OBJECT',
           properties: {
             문항번호: { type: 'INTEGER' },
-            답안: { type: 'STRING', description: '학생이 쓴 그대로. 없으면 빈 문자열' },
+            답안: { type: 'STRING', description: '학생이 쓴 그대로. 칸 밖으로 이어 쓴 글도 포함. 없으면 빈 문자열' },
+            칸밖포함: { type: 'STRING', description: '답 칸 밖에 썼지만 이 물음의 답으로 보고 답안에 넣은 글. 없으면 빈 문자열' },
+            칸밖제외: { type: 'STRING', description: '이 물음 근처 칸 밖에 있었지만 낙서·연습 계산으로 보고 뺀 글과 그 까닭. 없으면 빈 문자열' },
             읽기어려움: { type: 'BOOLEAN', description: '글씨를 확실히 읽지 못한 곳이 있으면 true' }
           },
-          required: ['문항번호', '답안']
+          propertyOrdering: ['문항번호', '답안', '칸밖포함', '칸밖제외', '읽기어려움'],
+          required: ['문항번호', '답안', '칸밖포함', '칸밖제외']
         }
       },
       적힌이름: { type: 'STRING', description: '답안지에 적힌 학생 이름(없으면 빈 문자열)' },
@@ -859,19 +893,40 @@ function proxyParts_(files) {
   return list.map(function (f) { return { inline_data: { mime_type: f.mime, data: f.data } }; });
 }
 
-function proxyPrompt_(items) {
+function proxyPrompt_(items, context) {
+  var ctx = {};
+  (context || []).forEach(function (c) { ctx[c.순서] = c; });
   var qs = items.map(function (q) {
-    return q.순서 + '번' + (q.문제 ? ' (문제 ' + q.문제 + ')' : '') + (q.교사채점 === '예' ? ' [그리기·표시 문항]' : '') + ': ' +
-      String(q.문항 || '').replace(/\s+/g, ' ').slice(0, 300);
+    var c = ctx[q.순서] || {};
+    var L = ['■ ' + q.순서 + '번' + (q.문제 ? ' (문제 ' + q.문제 + ')' : '') + (q.교사채점 === '예' ? ' [그리기·표시 문항]' : '')];
+    if (String(c.자료 || '').trim()) L.push('  [자료] ' + String(c.자료).trim());
+    L.push('  [물음] ' + String(q.문항 || '').trim());
+    if (c.요소 && c.요소.length) L.push('  [채점 요소] ' + c.요소.join(', '));
+    if (String(c.예시답안 || '').trim()) L.push('  [예시 답안 — 어느 물음의 답인지 구분하는 데만 쓸 것] ' + String(c.예시답안).trim());
+    return L.join('\n');
   }).join('\n');
   return [
     '첨부한 사진·PDF는 초등학생 한 명이 종이에 손으로 쓴 서·논술형 답안지(시험지에 직접 쓴 것일 수 있음)입니다.',
-    '아래 문항 번호별로 학생이 쓴 답을 글자 그대로 옮겨 적으세요.',
+    '아래 물음별로 학생이 쓴 답을 글자 그대로 옮겨 적으세요.',
     '',
     '[문항]',
     qs,
     '',
-    '[규칙]',
+    '[예시 답안 사용 규칙 — 반드시 지킬 것]',
+    '- 예시 답안은 어느 글이 어느 물음의 답인지, 칸 밖 글이 풀이의 연장인지 구분하는 데만 씁니다.',
+    '- 글씨는 보이는 그대로 읽습니다. 흐리거나 애매한 글씨를 예시 답안에 맞춰 읽지 않습니다. 확실하지 않으면 [?]로 적습니다.',
+    '- 학생이 틀리게 쓴 내용, 예시 답안과 다른 내용도 그대로 옮깁니다. 고치거나 보태지 않습니다.',
+    '',
+    '[칸 밖 글씨 — 반드시 지킬 것]',
+    '- 답란 밖에 썼더라도 어느 물음의 답인지 분명하면 그 물음의 답으로 인정해 답안에 넣습니다.',
+    '- 예: 칸이 모자라 칸 아래·옆·여백으로 이어 쓴 글, 화살표나 ※·* 표시로 이어 붙인 글, 칸 위나 줄 사이에 끼워 넣은 글, 칸 밖에 쓴 풀이 과정·식·답.',
+    '- 이어 쓴 글은 읽는 순서대로 칸 안 글 뒤(또는 끼워 넣은 자리)에 붙입니다. 칸 밖 표시는 하지 않고 자연스럽게 이어 붙입니다.',
+    '- 그렇게 넣은 칸 밖 글은 칸밖포함에도 그대로 한 번 더 적습니다.',
+    '- 낙서로 보고 빼는 것은 다음뿐입니다: 물음과 상관없는 말·그림, 줄 긋거나 지운 글씨, 어느 물음에도 속하지 않는 연습 계산. 뺀 글은 칸밖제외에 "글 — 뺀 까닭"으로 적습니다.',
+    '- 답인지 낙서인지 헷갈리면 빼지 말고 답안에 넣은 뒤, 칸밖포함에 적고 확인할점에도 "○번: 칸 밖 \'…\'를 답에 넣음 — 확인 필요"라고 씁니다.',
+    '- 종이 가장자리, 다음 물음 칸 근처, 쪽 아래쪽 여백까지 빠짐없이 살펴봅니다. 글씨가 작거나 연해도 놓치지 않습니다.',
+    '',
+    '[옮겨 적기 규칙]',
     '- 맞춤법·띄어쓰기·계산 실수를 고치지 말고 학생이 쓴 그대로 옮깁니다. 지운 글씨(줄 긋거나 지운 것)는 옮기지 않습니다.',
     '- 인쇄된 문항 글자는 옮기지 않습니다. 다만 답 칸에 인쇄된 이름(예: "판단에 대한 이유:", "풀이과정:", "비례식:", "(답: 원)", 표의 칸 이름)이 있으면 "[풀이과정] …", "[답] 100000원"처럼 칸 이름을 붙여 옮깁니다.',
     '- 인쇄된 선택지(예: "옳다 / 옳지 않다") 중 학생이 동그라미 치거나 표시한 것은 "[판단] 옳지 않다"처럼 적습니다. 표시가 없거나 둘 다 표시했으면 그대로 적고 확인할점에 씁니다.',
@@ -880,7 +935,7 @@ function proxyPrompt_(items) {
     '- [그리기·표시 문항]은 "[그림] 2층: 왼쪽 뒤, 가운데 …"처럼 학생이 그리거나 표시한 내용을 짧게 설명합니다. 아무것도 없으면 빈 문자열입니다.',
     '- 문단을 나눈 곳만 줄을 바꿉니다. 칸이 좁아서 줄이 바뀐 곳은 이어 씁니다.',
     '- 읽을 수 없는 글자는 [?]로 적고 읽기어려움을 true로 합니다.',
-    '- 답이 비어 있으면 빈 문자열로 둡니다. 어느 문항의 답인지 헷갈리면 확인할점에 적습니다.',
+    '- 답이 비어 있으면 빈 문자열로 둡니다. 어느 물음의 답인지 헷갈리면 확인할점에 적습니다.',
     '- 답안지 위쪽에 적힌 번호와 이름을 적힌번호, 적힌이름에 넣습니다. (반)과 (번)을 헷갈리지 않습니다.',
     '- 다른 학생의 답안지가 섞여 있는 것 같으면(이름·번호·글씨가 바뀜) 확인할점에 적습니다.',
     '지정된 JSON 형식으로만 답하세요.'
@@ -895,11 +950,11 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
   var p = proxyItems_(token, evalId);
   if (!p.items.length) throw new Error('문항이 등록되지 않은 평가입니다.');
   var parts = proxyParts_(files);
-  parts.push({ text: proxyPrompt_(p.items) });
+  parts.push({ text: proxyPrompt_(p.items, p.context) });
 
   var out;
   try {
-    out = await callGemini_(null, { retries: 1, schema: proxyReadSchema_(), parts: parts });
+    out = await callGemini_(null, { retries: 1, schema: proxyReadSchema_(), parts: parts, highRes: true });
   } catch (err) {
     throw new Error('답안지를 읽지 못했습니다.\n' + err.message);
   }
@@ -908,11 +963,16 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
   var byNo = {};
   (out['문항들'] || []).forEach(function (r) { byNo[Number(r['문항번호'])] = r; });
   var answers = {};
+  var outside = {};
   var unread = 0;
   p.items.forEach(function (q) {
     var r = byNo[Number(q.순서)];
     var t = r ? String(r['답안'] || '').trim() : '';
     answers[q.문항ID] = t;
+    var inc = r ? String(r['칸밖포함'] || '').trim() : '', exc = r ? String(r['칸밖제외'] || '').trim() : '';
+    if (inc || exc) outside[q.문항ID] = { 포함: inc, 제외: exc };
+    if (inc) notes.push(q.순서 + '번: 칸 밖에 쓴 "' + inc.slice(0, 60) + (inc.length > 60 ? '…' : '') + '"을(를) 답에 넣었습니다.');
+    if (exc) notes.push(q.순서 + '번: 칸 밖 "' + exc.slice(0, 80) + (exc.length > 80 ? '…' : '') + '"은(는) 낙서로 보고 뺐습니다. 답이면 직접 넣어 주세요.');
     if (!t) { notes.push(q.순서 + '번 답을 찾지 못했습니다. 비어 있으면 그대로 두세요.'); return; }
     if (r['읽기어려움'] || /\[\?\]/.test(t)) { unread++; notes.push(q.순서 + '번에 읽기 어려운 글씨가 있습니다. [?] 부분을 답안지와 비교해 고쳐 주세요.'); }
     if (t.length > q.글자수제한) notes.push(q.순서 + '번은 ' + t.length + '자로 글자 수 제한(' + q.글자수제한 + '자)보다 깁니다.');
@@ -949,7 +1009,7 @@ async function teacherReadAnswerFiles(token, evalId, number, files) {
   }
 
   return {
-    답안: answers, 확인할점: notes, 읽기어려움: unread,
+    답안: answers, 칸밖: outside, 확인할점: notes, 읽기어려움: unread,
     적힌번호: written.번호, 적힌이름: written.이름,
     학생: target ? { 번호: target['번호'], 이름: target['이름'] } : null, 찾은방법: match,
     모델: LAST_MODEL_USED || getGeminiModel_()

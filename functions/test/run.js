@@ -12,12 +12,13 @@ Module._load = function (req, ...rest) {
 let GEMINI_CALLS = [];
 global.fetch = async (url, opt) => {
   GEMINI_CALLS.push({ url, body: opt.body });
+  if (global.__rejectThinking && /thinkingConfig/.test(opt.body)) return { status: 400, text: async () => '{"error":{"message":"Unknown name \\"thinkingConfig\\""}}' };
   if (/models\?/.test(url)) return { status: 200, text: async () => JSON.stringify({ models: [{ name: 'models/gemini-3.6-flash', supportedGenerationMethods: ['generateContent'] }] }) };
   const parts = JSON.parse(opt.body).contents[0].parts;
   if (parts[0].inline_data && /손으로 쓴/.test(parts[parts.length - 1].text)) {
     const exam = /\(문제 1\)/.test(parts[parts.length - 1].text);
     const r = exam
-      ? { 문항들: [{ 문항번호: 1, 답안: '[판단] 옳지 않다 [이유] 12-8-1=3' }, { 문항번호: 2, 답안: '[그림] 2층에 3개' }], 적힌이름: '이바다', 적힌번호: '2', 확인할점: [] }
+      ? { 문항들: [{ 문항번호: 1, 답안: '[판단] 옳지 않다 [이유] 12-8-1=3 그래서 3개', 칸밖포함: '그래서 3개', 칸밖제외: '' }, { 문항번호: 2, 답안: '[그림] 2층에 3개', 칸밖포함: '', 칸밖제외: '고양이 그림 — 물음과 상관없음' }], 적힌이름: '이바다', 적힌번호: '2', 확인할점: [] }
       : { 문항들: [{ 문항번호: 1, 답안: '일회용품을 줄[?]자', 읽기어려움: true }], 적힌이름: '홍길동', 적힌번호: '2', 확인할점: [] };
     return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
   }
@@ -34,7 +35,7 @@ global.fetch = async (url, opt) => {
   const prompt = parts[0].text;
   const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
   const out = labels.length
-    ? { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 9, 근거: '"줄이자"라고 써서 주장 조건을 채웠습니다.' }, { 평가요소: '근거', 판정수준: '중', 점수: 2, 근거: '하나만 썼습니다.' }], 총평: '좋아요' }] })) }
+    ? { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 9, 근거: '"줄이자"라고 써서 주장 조건을 채웠습니다.' }, { 평가요소: '근거', 판정수준: '중', 점수: 2, 근거: '하나만 썼습니다.', 답의뜻: '이유를 하나 들었다', 확인필요: true }], 총평: '좋아요' }] })) }
     : { 요소별: [], 총평: '연결 정상', 예상점수: 1 };
   return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) };
 };
@@ -241,7 +242,23 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   GEMINI_CALLS = [];
   await call(t, 'teacherRunClassBatch', xev);
   const xp = GEMINI_CALLS.map(c => c.body).join('');
-  ok(GEMINI_CALLS.length === 1 && /채점 유의사항/.test(xp) && /통분해도 정답/.test(xp) && !/SECRET-DRAW/.test(xp), 'AI에 유의사항 보내고 그리기 문항은 안 보냄');
+  const xcalls = GEMINI_CALLS.length;
+  const gb = JSON.parse(GEMINI_CALLS[0].body);
+  const elSchema = gb.generationConfig.responseSchema.properties.학생들.items.properties.문항들.items.properties.요소별.items;
+  ok(elSchema.propertyOrdering.join(',') === '평가요소,답의뜻,근거,판정수준,점수,확인필요' && !gb.generationConfig.thinkingConfig, '채점 응답 순서·생각하기 기본 끔');
+  ok(/핵심 단어가 들어 있는 것만으로 인정하지 않습니다/.test(gb.contents[0].parts[0].text), '핵심어 규칙');
+  const xd = (await call(t, 'teacherGetStudentAnswers', xev, '1')).문항[0].AI요소상세;
+  ok(xd.요소.some(e => e.확인필요 === true && e.답의뜻 === '이유를 하나 들었다'), '답의뜻·확인필요 저장');
+  ok((await call(su, 'adminSaveGradingSettings', false, 5, true, true)).grading.thinking === true, '생각하기 켜기');
+  GEMINI_CALLS = [];
+  await call(t, 'teacherReevaluateStudent', xev, '3');
+  ok(JSON.parse(GEMINI_CALLS[0].body).generationConfig.thinkingConfig.thinkingLevel === 'high', '생각하기 켜면 thinkingLevel high');
+  global.__rejectThinking = true; GEMINI_CALLS = [];
+  await call(t, 'teacherReevaluateStudent', xev, '3');
+  ok(GEMINI_CALLS.length === 2 && !JSON.parse(GEMINI_CALLS[1].body).generationConfig.thinkingConfig && (await call(t, 'teacherGetStudentAnswers', xev, '3')).문항[0].상태 === 'AI평가완료', '모델이 생각하기를 모르면 빼고 다시');
+  global.__rejectThinking = false;
+  await call(su, 'adminSaveGradingSettings', false, 5, true, false);
+  ok(xcalls === 1 && /채점 유의사항/.test(xp) && /통분해도 정답/.test(xp) && !/SECRET-DRAW/.test(xp), 'AI에 유의사항 보내고 그리기 문항은 안 보냄');
   xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
   ok(xa.문항[0].상태 === 'AI평가완료' && xa.문항[1].상태 === '교사채점대기', 'AI 채점 후 상태');
   ok((await call(t, 'teacherGetSubmissions', xev)).rows.find(r => r.번호 === '1').상태 === 'AI평가완료', '학생 요약 상태');
@@ -270,7 +287,14 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   const xr = await call(t, 'teacherReadAnswerFiles', xev, '', [{ name: '1.pdf', mime: 'application/pdf', data: 'JVBERi0x' }]);
   ok(xr.학생 && xr.학생.번호 === '4' && xr.찾은방법 === '이름' && xr.적힌번호 === '2', '이름으로 학생 찾기 ' + JSON.stringify(xr.학생));
   ok(xr.답안[xq1].includes('[판단]') && xr.확인할점.some(n => /적힌 번호/.test(n)), '옮겨 적기·번호 불일치 알림');
-  ok((await call(t, 'teacherGetProxyItems', xev)).문항.length === 2, '반 전체 올리기 문항');
+  ok(xr.칸밖[xq1].포함 === '그래서 3개' && xr.칸밖[xq2].제외 && xr.확인할점.some(n => /칸 밖에 쓴/.test(n)) && xr.확인할점.some(n => /낙서로 보고 뺐/.test(n)), '칸 밖 글씨 보고');
+  const ocrCall = GEMINI_CALLS[GEMINI_CALLS.length - 1];
+  const ocrBody = JSON.parse(ocrCall.body);
+  const ocrText = ocrBody.contents[0].parts.slice(-1)[0].text;
+  ok(/답란 밖에 썼더라도/.test(ocrText) && /예시 답안 사용 규칙/.test(ocrText) && /옳지 않다 12-8-1=3/.test(ocrText) && /\[채점 요소\] 주장, 근거/.test(ocrText), 'OCR 지시문 맥락·칸 밖 규칙');
+  ok(ocrBody.generationConfig.mediaResolution === 'MEDIA_RESOLUTION_HIGH', 'OCR 고해상도');
+  const tp = await call(t, 'teacherGetProxyItems', xev);
+  ok(tp.문항.length === 2 && !('context' in tp) && !tp.문항[0].예시답안, '반 전체 올리기 문항 (예시답안은 화면에 안 보냄)');
 
   // 설정·진단
   const st = await call(su, 'adminGetSettings');

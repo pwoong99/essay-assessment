@@ -104,6 +104,11 @@ function buildFixedPart_(evalRow, items, withSummary) {
 
   lines.push('[채점 규칙]');
   lines.push('- 학생마다, 문항마다 따로 판단합니다. 다른 학생의 답안과 비교하지 않습니다.');
+  lines.push('- 평가요소마다 다음 순서로 판단합니다. ① 답의뜻: 학생이 이 요소와 관련해 실제로 무슨 말을 했는지 문장 전체의 뜻을 한 줄로 풀어 씁니다(단어를 옮겨 적는 것이 아니라 학생의 주장·설명이 무엇인지). ② 근거: 그 뜻이 기준 문장의 조건을 채우는지 따집니다. ③ 그 다음에 수준을 고릅니다.');
+  lines.push('- 핵심 단어가 들어 있는 것만으로 인정하지 않습니다. 문장 전체의 뜻이 기준과 맞고, 문항이 묻는 것에 대한 답이 되어야 인정합니다.');
+  lines.push('- 다음은 그 요소를 채우지 못한 것으로 봅니다: 핵심 단어만 나열함, 문항이나 자료의 말을 그대로 베껴 씀, 원인과 결과·대상을 뒤바꿔 씀, 앞뒤가 모순됨, 문장이 말이 되지 않음, 다른 물음에 대한 답을 씀.');
+  lines.push('- 맞춤법이 틀리거나 표현이 서툴러도 뜻이 통하면 인정합니다. (위 규칙은 뜻이 틀린 경우에만 해당합니다.)');
+  lines.push('- 두 수준 사이에서 애매하면 낮은 쪽을 고르고 확인필요를 true로 합니다. 글씨를 옮긴 답안이라 [?]가 있어 뜻을 확정하기 어려울 때도 확인필요를 true로 합니다. 분명하면 false입니다.');
   lines.push('- 평가요소마다 기준 문장에 맞는 수준 하나를 고르고, 그 수준의 점수를 그대로 씁니다. 루브릭에 없는 점수는 쓰지 않습니다.');
   lines.push('- 판정수준에는 루브릭에 적힌 수준 이름(예: 상, 중, 하)을 그대로 씁니다.');
   lines.push('- 근거는 한 문장으로 씁니다. 학생 답안의 표현을 따옴표로 짧게 인용하고, 그 표현이 기준 문장의 어떤 조건을 채웠는지 또는 무엇이 모자란지를 이어서 씁니다.');
@@ -154,18 +159,24 @@ function batchSchema_(withSummary) {
         type: 'OBJECT',
         properties: {
           평가요소: { type: 'STRING' },
+          답의뜻: { type: 'STRING', description: '이 요소와 관련해 학생이 실제로 한 말의 뜻을 한 줄로 풀어 씀' },
+          근거: { type: 'STRING', description: '학생 표현 인용 + 그 뜻이 기준 조건을 채우는지·무엇이 모자란지를 담은 한 문장. 인용만 쓰지 않는다.' },
           판정수준: { type: 'STRING' },
           점수: { type: 'NUMBER' },
-          근거: { type: 'STRING', description: '학생 표현 인용 + 그 수준으로 판정한 까닭을 담은 한 문장. 인용만 쓰지 않는다.' }
+          확인필요: { type: 'BOOLEAN', description: '수준 판단이 애매하거나 글씨 때문에 뜻이 불확실하면 true' }
         },
-        required: ['평가요소', '판정수준', '점수', '근거']
+        // 판단을 먼저 쓰고 수준을 나중에 고르도록 순서를 고정한다
+        propertyOrdering: ['평가요소', '답의뜻', '근거', '판정수준', '점수', '확인필요'],
+        required: ['평가요소', '답의뜻', '근거', '판정수준', '점수', '확인필요']
       }
     }
   };
   var itemRequired = ['문항번호', '요소별'];
+  var itemOrder = ['문항번호', '요소별'];
   if (withSummary) {
     itemProps['총평'] = { type: 'STRING' };
     itemRequired.push('총평');
+    itemOrder.push('총평');
   }
   return {
     type: 'OBJECT',
@@ -178,9 +189,10 @@ function batchSchema_(withSummary) {
             학생: { type: 'STRING' },
             문항들: {
               type: 'ARRAY',
-              items: { type: 'OBJECT', properties: itemProps, required: itemRequired }
+              items: { type: 'OBJECT', properties: itemProps, required: itemRequired, propertyOrdering: itemOrder }
             }
           },
+          propertyOrdering: ['학생', '문항들'],
           required: ['학생', '문항들']
         }
       }
@@ -475,7 +487,8 @@ function scoreFromRubric_(item, elems) {
     }
 
     total += score;
-    lines.push({ 평가요소: el, 판정수준: lv, 점수: score, 근거: String(e['근거'] || '') });
+    lines.push({ 평가요소: el, 판정수준: lv, 점수: score, 근거: String(e['근거'] || ''),
+                 답의뜻: String(e['답의뜻'] || ''), 확인필요: e['확인필요'] === true });
   });
 
   // 루브릭 요소 중 AI가 빠뜨린 것은 0점으로 남겨 둔다 (교사가 보고 판단)
@@ -512,7 +525,9 @@ function writeItemResult_(sh, rowIndex, item, result, model) {
     'AI평가내용': detail,
     'AI요소별점수': per,
     'AI요소상세': JSON.stringify({
-      요소: scored.lines.map(function (e) { return { 평가요소: e.평가요소, 판정수준: e.판정수준, 점수: e.점수, 근거: e.근거 }; }),
+      요소: scored.lines.map(function (e) {
+        return { 평가요소: e.평가요소, 판정수준: e.판정수준, 점수: e.점수, 근거: e.근거, 답의뜻: e.답의뜻 || '', 확인필요: !!e.확인필요 };
+      }),
       총평: String(result['총평'] || '')
     }),
     'AI예상점수': scored.total,

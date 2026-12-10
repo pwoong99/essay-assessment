@@ -8,17 +8,17 @@ global.fetch = async (url, opt) => {
   const parts = JSON.parse(opt.body).contents[0].parts;
   if (parts[0].inline_data) {
     global.__readN = (global.__readN || 0) + 1;
-    const nos = [...parts[parts.length - 1].text.matchAll(/^(\d+)번/gm)].map(m => Number(m[1]));
+    const nos = [...parts[parts.length - 1].text.matchAll(/^■ (\d+)번/gm)].map(m => Number(m[1]));
     const names = ['김하늘', '이바다', '박구름'];
     const k = (global.__readN - 1) % 3;
     await new Promise(r => setTimeout(r, 300));
-    const r = { 문항들: nos.map(n => ({ 문항번호: n, 답안: n === 1 ? '[판단] 옳지 않다 [이유] 12-8-1=3이므로 3개입[?]다.' : '[그림] 2층에 3개', 읽기어려움: n === 1 })),
+    const r = { 문항들: nos.map(n => ({ 문항번호: n, 답안: n === 1 ? '[판단] 옳지 않다 [이유] 12-8-1=3이므로 3개입[?]다. 그래서 하린이 기억은 틀렸다' : '[그림] 2층에 3개', 칸밖포함: n === 1 ? '그래서 하린이 기억은 틀렸다' : '', 칸밖제외: n === 2 ? '7×8=56 — 어느 물음에도 속하지 않는 연습 계산' : '', 읽기어려움: n === 1 })),
       적힌이름: names[k], 적힌번호: String(k + 1), 확인할점: [] };
     return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(r) }] } }] }) };
   }
   const prompt = parts[0].text;
   const labels = [...prompt.matchAll(/=== 학생 ([A-J]) ===/g)].map(m => m[1]);
-  const out = { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 판정수준: '상', 점수: 3, 근거: '"줄이자"라고 써서 조건을 채웠습니다.' }], 총평: '잘했어요' }] })) };
+  const out = { 학생들: labels.map(l => ({ 학생: l, 문항들: [{ 문항번호: 1, 요소별: [{ 평가요소: '주장', 답의뜻: '㉡과 ㉢이 불이 켜지지 않는 회로라고 했다', 근거: '"㉡, ㉢"이라고 써서 두 회로를 모두 맞게 골랐습니다.', 판정수준: '상', 점수: 1, 확인필요: false }, { 평가요소: '근거', 답의뜻: '전선이 한쪽에만 연결되어 있어서라고 했지만 어느 회로인지 나누지 않았다', 근거: '"전선이 한쪽에만"이라고만 써서 ㉡·㉢ 각각의 까닭이 드러나지 않았습니다.', 판정수준: '중', 점수: 1, 확인필요: true }], 총평: '잘했어요' }] })) };
   return { status: 200, text: async () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify(out) }] } }] }) };
 };
 const { api } = require('../index.js');
