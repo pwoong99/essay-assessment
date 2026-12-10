@@ -155,6 +155,8 @@ var LOGGED_IN = 'fb';
  * ======================================================== */
 function paintTopbar() {
   var bar = $('topbar');
+  document.body.classList.toggle('compact', !!S.token && S.role !== 'student');   // 교사·관리자 화면은 촘촘하게
+  if (!(S.token && S.role !== 'student' && S.isAdmin && S.mode === 'teacher')) $('topCls').innerHTML = '';
   if (!S.token) { bar.style.display = 'none'; return; }
   bar.style.display = '';
 
@@ -704,8 +706,7 @@ function teacherHome() {
 
 function teacherShell() {
   render(
-    '<div class="wrap" style="padding-top:18px">' +
-      (S.isAdmin ? tvClassPicker() : '') +
+    '<div class="wrap" style="padding-top:6px">' +
       '<div class="tabs">' +
         '<button class="tab" data-tab="dash">대시보드</button>' +
         '<button class="tab" data-tab="grade">답안 채점</button>' +
@@ -721,6 +722,7 @@ function teacherShell() {
       teacherPaint();
     });
   });
+  $('topCls').innerHTML = S.isAdmin ? tvClassPicker() : '';
   var pick = $('tvClassSel');
   if (pick) pick.addEventListener('change', function () {
     S.viewClass = (pick.value === S.classroom && S.isHomeroom) ? '' : pick.value;
@@ -734,16 +736,13 @@ function teacherShell() {
 function tvClassPicker() {
   var list = (S.opts && S.opts.classes) || [];
   var cur = tvClass();
-  return '<div class="card" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 16px;margin-bottom:12px">' +
-    '<b>학급 보기</b>' +
-    '<select id="tvClassSel" style="width:auto;min-width:110px">' +
+  return '<label for="tvClassSel" title="관리자는 모든 반의 답안과 점수를 볼 수 있습니다. 점수를 확정하면 확정교사에 내 이름이 남습니다.">학급 보기</label>' +
+    '<select id="tvClassSel" title="관리자는 모든 반의 답안과 점수를 볼 수 있습니다. 점수를 확정하면 확정교사에 내 이름이 남습니다.">' +
       list.map(function (c) {
         return '<option value="' + esc(c) + '"' + (c === cur ? ' selected' : '') + '>' + esc(c) +
           (S.isHomeroom && c === S.classroom ? ' (우리 반)' : '') + '</option>';
       }).join('') +
-    '</select>' +
-    '<span class="card-sub">관리자는 모든 반의 답안과 점수를 볼 수 있습니다. 점수를 확정하면 확정교사에 내 이름이 남습니다.</span>' +
-  '</div>';
+    '</select>';
 }
 
 function teacherPaint() {
@@ -1790,27 +1789,26 @@ function tvPaintAnswer(d) {
 
   var html =
     '<div class="card">' +
-      '<div class="card-head">' +
-        '<button class="ghost sm" id="tvBackSub">← 제출 현황</button>' +
-        '<div class="spacer"></div>' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+        '<button class="ghost sm" id="tvBackSub" title="제출 현황으로">←</button>' +
+        '<h2 style="margin:0;font-size:17px">' + esc(number) + '번 ' + esc(d.학생.이름) + ' 채점 상세</h2>' +
+        '<span class="badge info" style="font-size:13px">총점 ' + (d.확정합 === '' ? '-' : fmtPt(d.확정합)) + '점 / ' + d.평가.총배점 + '점</span>' +
+        (d.확정문항수 < d.문항수 ? '<span class="badge warn">예상 합계 ' + fmtPt(predSum) + '점 · 확정 ' + d.확정문항수 + '/' + d.문항수 + '문항</span>' : '<span class="badge ok">모두 확정</span>') +
+        '<span style="flex:1"></span>' +
         '<button class="sm" id="tvPrevTop">◀ 이전 학생</button>' +
         '<button class="sm" id="tvNextTop">다음 학생 ▶</button>' +
       '</div>' +
-      '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
-        '<h2 style="margin:0">' + esc(number) + '번 ' + esc(d.학생.이름) + ' 채점 상세</h2>' +
-        '<span class="badge info" style="font-size:13px">총점 ' + (d.확정합 === '' ? '-' : fmtPt(d.확정합)) + '점 / ' + d.평가.총배점 + '점</span>' +
-        (d.확정문항수 < d.문항수 ? '<span class="badge warn">예상 합계 ' + fmtPt(predSum) + '점 · 확정 ' + d.확정문항수 + '/' + d.문항수 + '문항</span>' : '<span class="badge ok">모두 확정</span>') +
-      '</div>' +
-      '<div class="card-sub mt">' + esc(d.평가.평가명) + ' · 제출 ' + esc(fmtDate(d.학생.제출시각)) + '</div>' +
-      '<div class="itabs mt"><span class="small muted" style="font-weight:600">문항 전환</span>' +
-        items.map(function (x, i) {
-          return '<button class="itab' + (i === cur ? ' on' : '') + '" data-itab="' + i + '">' + esc(labels[i]) + ' ' + chip(x) + '</button>';
-        }).join('') +
-      '</div>' +
-      '<div class="btn-row mt" style="justify-content:flex-end">' +
+      '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">' +
+        '<span class="small muted">' + esc(d.평가.평가명) + ' · 제출 ' + esc(fmtDate(d.학생.제출시각)) + '</span>' +
+        '<span style="flex:1"></span>' +
         '<button class="ghost sm" id="tvPdfOne">PDF 저장·인쇄</button>' +
         '<button class="ghost sm" id="tvReevalAll">전체 AI 재평가</button>' +
         '<button class="sm" id="tvConfirmAll">남은 문항 AI 점수로 확정</button>' +
+      '</div>' +
+      '<div class="itabs" style="margin-top:8px"><span class="small muted" style="font-weight:600">문항 전환</span>' +
+        items.map(function (x, i) {
+          return '<button class="itab' + (i === cur ? ' on' : '') + '" data-itab="' + i + '">' + esc(labels[i]) + ' ' + chip(x) + '</button>';
+        }).join('') +
       '</div>' +
     '</div>';
 
@@ -1833,7 +1831,7 @@ function tvPaintAnswer(d) {
         (r.수준예시 ? '<div class="hint">예: ' + esc(r.수준예시) + '</div>' : '') + '</div>';
     });
     html +=
-      '<div class="card" id="itemTop" style="scroll-margin-top:84px">' +
+      '<div class="card" id="itemTop" style="scroll-margin-top:60px">' +
         '<div class="card-head"><span class="badge info">' + lab + '</span>' +
           '<span class="badge">' + esc(q.유형) + ' · ' + esc(q.배점) + '점</span>' +
           (teacherItem ? '<span class="badge warn">교사 직접 채점</span>' : '') +
@@ -1893,24 +1891,26 @@ function tvPaintAnswer(d) {
       '<div class="card dedu">' +
         '<div class="card-head"><h2 style="font-size:16px">🔍 ' + lab + ' 감점 사유 요약</h2><div class="spacer"></div>' +
           '<button class="ghost sm" id="dedRegen">점수대로 다시 만들기</button></div>' +
-        '<textarea id="dedText" style="min-height:80px" placeholder="감점 없음"></textarea>' +
+        '<textarea id="dedText" style="min-height:52px" placeholder="감점 없음"></textarea>' +
         '<div class="hint">요소 점수를 바꾸면 자동으로 다시 적힙니다. 직접 고치면 그대로 둡니다. 확정하면 결과 PDF에 들어갑니다.</div>' +
       '</div>';
+    html = html.replace(/<\/div>$/, '');   // 아래 "AI와 판정이 다름"을 같은 카드 안에 넣는다
 
     // 4. AI와 판정이 다름
     var hasAi = !teacherItem && q.상태 !== 'AI평가실패' && (q.AI평가내용 || E.summary);
     if (hasAi) {
       html +=
-        '<div class="card"><div class="note-box' + (q.판정다름 ? ' on' : '') + '" id="nb-' + esc(q.답안ID) + '" style="margin:0">' +
+        '<div class="note-box' + (q.판정다름 ? ' on' : '') + '" id="nb-' + esc(q.답안ID) + '" style="margin:10px 0 0;background:#fff">' +
           '<label class="check" style="margin:0 0 6px"><input type="checkbox" id="df-' + esc(q.답안ID) + '"' + (q.판정다름 ? ' checked' : '') + '> ' +
             '<b>AI와 판정이 다름</b></label>' +
-          '<textarea id="nt-' + esc(q.답안ID) + '" style="min-height:60px" ' +
+          '<textarea id="nt-' + esc(q.답안ID) + '" style="min-height:44px" ' +
             'placeholder="어느 요소를 왜 다르게 봤는지 한 줄로. 예) 근거 요소 — 지문에 없는 근거라 \'하\'로 봄">' + esc(q.교사의견 || '') + '</textarea>' +
           '<div class="btn-row mt" style="justify-content:space-between;align-items:center">' +
             '<span class="hint" style="margin:0">요소 점수를 AI와 다르게 바꾸면 자동으로 체크됩니다. 관리자 화면 [AI 점검]에 모입니다.</span>' +
             '<button class="ghost sm" data-note="' + esc(q.답안ID) + '">의견만 저장</button>' +
-          '</div></div></div>';
+          '</div></div>';
     }
+    html += '</div>';
 
     // 5. 확정 버튼
     html +=
@@ -2379,7 +2379,7 @@ var AV = { tab: 'evals', classes: [], subjects: [], evalId: '', items: [] };
 
 function adminHome() {
   render(
-    '<div class="wrap" style="padding-top:18px">' +
+    '<div class="wrap" style="padding-top:6px">' +
       '<div class="tabs">' +
         '<button class="tab" data-atab="evals">평가 관리</button>' +
         '<button class="tab" data-atab="subjects">교과 관리</button>' +

@@ -355,3 +355,52 @@
 .elrow-in input { width: 80px; text-align: center; font-size: 18px; font-weight: 700; }
 .dedu { background: #fff6f6; border-color: #f6d3d3; }
 .savebar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; position: sticky; bottom: 8px; z-index: 5; box-shadow: 0 6px 18px rgba(0,0,0,.08); }
+
+/* 상단 바의 학급 보기 */
+.topcls:empty { display: none; }
+.topcls { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--text-soft); }
+.topcls select { width: auto; min-width: 104px; padding: 4px 30px 4px 10px; font-size: 13px; }
+
+/* 교사·관리자 화면: 글자와 여백을 줄여 스크롤을 덜 하게 */
+body.compact { font-size: 14px; line-height: 1.5; }
+.compact .topbar-inner { padding: 6px 16px; }
+.compact .brand { font-size: 14px; }
+.compact .brand small { font-size: 11px; }
+.compact .who { padding: 3px 10px; font-size: 12.5px; }
+.compact .card { padding: 14px 16px; margin-bottom: 10px; }
+.compact .card-head { margin-bottom: 8px; gap: 8px; }
+.compact .card-head h2 { font-size: 15.5px; }
+.compact .card-sub { margin-top: -4px; margin-bottom: 10px; font-size: 12.5px; }
+.compact .tabs { margin: 6px 0 8px; }
+.compact .tab { padding: 5px 13px; font-size: 13.5px; }
+.compact input[type=text], .compact input[type=email], .compact input[type=password], .compact input[type=number],
+.compact select, .compact textarea { padding: 7px 10px; font-size: 14px; }
+.compact textarea { min-height: 60px; line-height: 1.55; }
+.compact button { padding: 7px 13px; font-size: 13.5px; }
+.compact button.sm { padding: 4px 10px; font-size: 12.5px; }
+.compact button.ghost { padding: 5px 9px; }
+.compact th, .compact td { padding: 7px 8px; }
+.compact table { font-size: 13.5px; }
+.compact .prose { font-size: 13.5px; line-height: 1.6; }
+.compact .notice { padding: 8px 12px; margin-bottom: 8px; font-size: 13px; }
+.compact .panel .body { padding: 10px 12px; }
+.compact .field { margin-bottom: 10px; }
+.compact .mt { margin-top: 8px; }
+.compact .mb { margin-bottom: 8px; }
+.compact .badge { padding: 2px 8px; font-size: 11.5px; }
+.compact .hint { margin-top: 3px; font-size: 11.5px; }
+.compact .itabs { gap: 6px; }
+.compact .itab { padding: 3px 10px; font-size: 13px; }
+.compact .sbox { padding: 7px 10px; border-radius: 10px; }
+.compact .sbox-h { margin-bottom: 4px; font-size: 12.5px; }
+.compact .sbox-b { padding: 6px 10px; }
+.compact .sbox-b + .sbox-b { margin-top: 4px; }
+.compact .elrow { padding: 8px 12px; margin-top: 6px; gap: 10px; }
+.compact .elrow-t { margin-bottom: 2px; }
+.compact .elrow-why { margin-top: 4px; padding: 5px 9px; font-size: 12.5px; }
+.compact .lvbtns { margin-top: 5px; gap: 4px; }
+.compact .lvbtns button { padding: 2px 8px; font-size: 11.5px; }
+.compact .elrow-in input { width: 66px; font-size: 16px; padding: 5px 6px; }
+.compact .savebar { padding: 8px 14px; }
+.compact .note-box textarea { min-height: 44px; }
+.compact .rubric-item { padding: 4px 0; }
