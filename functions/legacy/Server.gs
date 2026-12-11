@@ -23,11 +23,12 @@
 var APP_INFO = {
   이름: '서·논술형 평가 보조 시스템',
   만든이: '푸르이든',
-  버전: '2.56'
+  버전: '2.66'
 };
 
 /** 변경 기록 (최신이 위). 날짜를 모르는 예전 기록은 비워 둔다. */
 var CHANGELOG = [
+  { 버전: '2.66', 날짜: '2026-12-11', 구분: '구조', 내용: '교과 채점 지침(교과 관리에서 교과마다 입력, 그 교과의 모든 채점에 반영) · 새 기준으로 다시 채점(확정 점수·의견은 두고 AI 판정만 새로, 바꾸기 전/후 일치 수 비교) · 확정과 다른 AI 점수 표시' },
   { 버전: '2.56', 날짜: '2026-12-10', 구분: '구조', 내용: '손글씨 읽기 개선(칸 밖 글씨 인정 규칙, 문항 자료·채점 요소·예시 답안 맥락 제공과 맞춰 읽기 금지, 칸 밖에서 넣은 글·뺀 글 따로 표시, 고해상도) · 채점 개선(학생 답의 뜻을 먼저 쓰고 판단, 핵심어만으로 인정 금지 규칙, 확인 필요 표시) · 설정에 깊게 생각하고 채점하기(기본 끔)' },
   { 버전: '2.46', 날짜: '2026-12-10', 구분: '수정', 내용: '다른 학생으로 넘어가면 첫 문항부터 보이게 함' },
   { 버전: '2.45', 날짜: '2026-12-10', 구분: '수정', 내용: '교사·관리자 화면을 촘촘하게(글자·여백 축소), 학급 보기를 상단 바로 이동, 채점 상세 머리·감점 사유 칸 합침' },
@@ -130,7 +131,7 @@ function getGradingSettings_() {
 var SCHEMA = {
   '교사':   [['교사ID','text'],['학급','text'],['이름','text'],['비밀번호해시','text'],['권한','text'],['등록일','datetime']],
   '학생':   [['학생ID','text'],['학급','text'],['번호','text'],['이름','text'],['비밀번호해시','text'],['등록일','datetime']],
-  '교과':   [['교과ID','text'],['교과명','text'],['등록일','datetime']],
+  '교과':   [['교과ID','text'],['교과명','text'],['등록일','datetime'],['채점지침','text']],
   '평가':   [['평가ID','text'],['교과ID','text'],['평가명','text'],['지문제목','text'],['지문','text'],['대상학급','text'],['공개여부','text'],['등록일','datetime'],
              ['AI지문방식','text'],['AI지문요약','text'],['피드백','text']],
   '문항':   [['문항ID','text'],['평가ID','text'],['순서','number'],['유형','text'],['배점','number'],['문항지문','text'],['문항','text'],['예시답안','text'],
@@ -140,7 +141,8 @@ var SCHEMA = {
              ['수준예시','text']],
   '답안':   [['답안ID','text'],['평가ID','text'],['문항ID','text'],['학급','text'],['번호','text'],['이름','text'],['답안','text'],['제출시각','datetime'],['상태','text'],['AI평가내용','text'],['AI요소별점수','text'],['AI예상점수','number'],['확정점수','number'],['확정시각','datetime'],['확정교사','text'],['AI모델','text'],
              ['판정다름','text'],['교사의견','text'],['의견시각','datetime'],
-             ['AI요소상세','text'],['확정요소점수','text'],['감점사유','text'],['제출방식','text']],
+             ['AI요소상세','text'],['확정요소점수','text'],['감점사유','text'],['제출방식','text'],
+             ['이전AI점수','text'],['AI재채점ID','text']],
   // 작성 중인 글. 학생 한 명당 한 행이고 제출하면 지운다. 교사에게 보이지 않는다.
   '임시저장': [['임시ID','text'],['평가ID','text'],['학급','text'],['번호','text'],['내용','text'],['저장시각','datetime']]
 };
@@ -938,7 +940,18 @@ function adminSetRole(token, teacherId, role) {
 
 function adminGetSubjects(token) {
   requireAdmin_(token);
-  return readAll_('교과').map(function (r) { return { 교과ID: r['교과ID'], 교과명: r['교과명'] }; });
+  return readAll_('교과').map(function (r) { return { 교과ID: r['교과ID'], 교과명: r['교과명'], 채점지침: r['채점지침'] || '' }; });
+}
+
+/** 교과 채점 지침 — 이 교과의 모든 평가를 채점할 때 AI에게 함께 보낸다 */
+function adminSetSubjectGuide(token, subjectId, text) {
+  requireAdmin_(token);
+  var row = findRow_('교과', '교과ID', subjectId);
+  if (!row) throw new Error('교과를 찾을 수 없습니다.');
+  var t = String(text || '').trim();
+  if (t.length > 4000) throw new Error('채점 지침은 4000자 이내로 써 주세요.');
+  writeCell_(getSheet_('교과'), '교과', row._row, '채점지침', t);
+  return { ok: true };
 }
 
 function adminAddSubject(token, name) {

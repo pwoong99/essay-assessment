@@ -380,7 +380,8 @@ async function evaluateGroup_(evalId, students, opts) {
   students.forEach(function (st) {
     var rows = st.rows.filter(function (a) {
       var q = itemById[a['문항ID']];
-      return a['상태'] !== ST_CONFIRMED && q && q['교사채점'] !== '예';   // 교사 직접 채점 문항은 AI에 보내지 않는다
+      if (!q || q['교사채점'] === '예') return false;   // 교사 직접 채점 문항은 AI에 보내지 않는다
+      return opts.keep ? true : a['상태'] !== ST_CONFIRMED;   // 새 기준으로 다시 채점할 때는 확정 문항도 보낸다
     });
     if (rows.length) group.push({ classroom: st.classroom, number: st.number, rows: rows });
   });
@@ -405,7 +406,7 @@ async function evaluateGroup_(evalId, students, opts) {
 
   var allRows = [];
   group.forEach(function (st) { allRows = allRows.concat(st.rows); });
-  allRows.forEach(function (a) { writeFields_(sh, '답안', a._row, { '상태': ST_AI_RUNNING }); });
+  allRows.forEach(function (a) { if (a['상태'] !== ST_CONFIRMED) writeFields_(sh, '답안', a._row, { '상태': ST_AI_RUNNING }); });
   await __flush();
 
   var prompt = buildFixedPart_(ev, items, withSummary) + buildStudentPart_(promptStudents);
@@ -442,7 +443,7 @@ async function evaluateGroup_(evalId, students, opts) {
       var q = itemById[a['문항ID']];
       var r = byNo[String(q['순서'])];
       if (!r) { missing.push(fresh); return; }
-      writeItemResult_(sh, fresh._row, q, r, model);
+      writeItemResult_(sh, fresh._row, q, r, model, { keep: opts.keep, prev: a, runId: opts.runId });
       evaluated++;
     });
   });
@@ -564,6 +565,93 @@ async function teacherRunClassBatch(token, evalId) {
     return a['평가ID'] === evalId && String(a['학급']) === String(s.classroom);
   }, __TIME_LIMIT_MS);
   return { ok: true, processed: r.processed, remaining: r.remaining, failed: r.failed };
+}
+
+/**
+ * 새 기준으로 다시 채점 — 확정 점수와 선생님 의견은 그대로 두고 AI 판정만 새로 받는다.
+ * runId 로 이번 회차에 이미 한 답안을 건너뛰므로, 시간 한도에 걸리면 같은 runId 로 다시 부르면 이어서 한다.
+ */
+async function teacherRegradeKeepConfirmed(token, evalId, runId) {
+  var s = myClass_(token);
+  var e = findRow_('평가', '평가ID', evalId);
+  if (!e || !isTargetClass_(e, s.classroom)) throw new Error('우리 반 대상 평가가 아닙니다.');
+  var rid = String(runId || '').trim();
+  if (!/^R\d{6,}$/.test(rid)) throw new Error('다시 채점 회차가 올바르지 않습니다.');
+
+  var items = itemsOfEvaluation_(evalId);
+  var itemById = {};
+  items.forEach(function (q) { itemById[q['문항ID']] = q; });
+  var isTarget = function (a) {
+    var q = itemById[a['문항ID']];
+    return a['평가ID'] === evalId && String(a['학급']) === String(s.classroom) && q && q['교사채점'] !== '예' &&
+      a['상태'] !== ST_TEACHER;
+  };
+  var pendingOf = function () {
+    return readAll_('답안').filter(function (a) { return isTarget(a) && String(a['AI재채점ID'] || '').indexOf(rid) !== 0; });
+  };
+
+  var started = Date.now();
+  var size = getGradingSettings_().batchSize;
+  var processed = 0, failed = 0;
+  while (Date.now() - started < __TIME_LIMIT_MS - 90000) {
+    var pend = pendingOf();
+    if (!pend.length) break;
+    var byStu = {}, order = [];
+    pend.forEach(function (a) {
+      var k = String(a['번호']);
+      if (!byStu[k]) { byStu[k] = { classroom: s.classroom, number: a['번호'], rows: [] }; order.push(k); }
+      byStu[k].rows.push(a);
+    });
+    var chunk = order.slice(0, size).map(function (k) { return byStu[k]; });
+    var r = await evaluateGroup_(evalId, chunk, { retries: 1, keep: true, runId: rid });
+    processed += r.evaluated || 0;
+    // 결과가 오지 않은 답안은 이번 회차에서 실패로 표시해 다시 돌지 않게 한다
+    var sh = getSheet_('답안');
+    var fresh = {};
+    readAll_('답안').forEach(function (a) { fresh[a['답안ID']] = a; });
+    chunk.forEach(function (st) {
+      st.rows.forEach(function (a) {
+        var f = fresh[a['답안ID']];
+        if (f && String(f['AI재채점ID'] || '').indexOf(rid) !== 0) {
+          writeFields_(sh, '답안', f._row, { 'AI재채점ID': rid + ':fail' });
+          failed++;
+        }
+      });
+    });
+    await __flush();
+  }
+
+  var remaining = pendingOf().length;
+  if (remaining) return { done: false, processed: processed, failed: failed, remaining: remaining };
+
+  // 끝났으면 확정 점수와 비교
+  var students = {};
+  readAll_('학생').forEach(function (st) { if (String(st['학급']) === String(s.classroom)) students[String(Number(st['번호']))] = st['이름']; });
+  var stats = {};
+  items.forEach(function (q) { stats[q['문항ID']] = { 순서: q['순서'], 문제: q['문제'] || '', 배점: q['배점'], 확정: 0, 이전일치: 0, 이전있음: 0, 지금일치: 0 }; });
+  var diffs = [], fails = 0;
+  readAll_('답안').forEach(function (a) {
+    if (!isTarget(a)) return;
+    if (String(a['AI재채점ID']) === rid + ':fail') fails++;
+    var st = stats[a['문항ID']];
+    if (!(a['상태'] === ST_CONFIRMED && a['확정점수'] !== '')) return;
+    st.확정++;
+    var conf = Number(a['확정점수']);
+    if (a['이전AI점수'] !== '' && a['이전AI점수'] !== null && a['이전AI점수'] !== undefined) {
+      st.이전있음++;
+      if (Math.abs(Number(a['이전AI점수']) - conf) < 0.001) st.이전일치++;
+    }
+    if (a['AI예상점수'] !== '' && Math.abs(Number(a['AI예상점수']) - conf) < 0.001) st.지금일치++;
+    else if (a['AI예상점수'] !== '') {
+      diffs.push({ 번호: a['번호'], 이름: students[String(Number(a['번호']))] || '', 문항순서: st.순서, 문제: st.문제,
+                   확정: conf, AI: Number(a['AI예상점수']), 이전AI: a['이전AI점수'] === '' ? '' : Number(a['이전AI점수']) });
+    }
+  });
+  return {
+    done: true, processed: processed, failed: fails,
+    문항: items.map(function (q) { return stats[q['문항ID']]; }),
+    다른답안: diffs.sort(function (x, y) { return Number(x.번호) - Number(y.번호) || x.문항순서 - y.문항순서; })
+  };
 }
 
 async function teacherReevaluateStudent(token, evalId, number) {

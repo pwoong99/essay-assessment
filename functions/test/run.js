@@ -276,6 +276,21 @@ const sEmail = (c, n) => 's-' + c + '-' + String(Number(n)).padStart(2, '0') + '
   const xpdf = await call(t, 'teacherExportPdf', xev, '1');
   ok(/감점 사유/.test(xpdf.html) && /막연함/.test(xpdf.html), 'PDF 감점 사유');
   ok(/문제 1 피드백/.test(xpdf.html) && /보통입니다/.test(xpdf.html) && /선생님이 채점했습니다/.test(xpdf.html), '결과 PDF 피드백');
+  // 교과 채점 지침 + 새 기준으로 다시 채점 (확정 유지)
+  await call(su, 'adminSetSubjectGuide', subj, '관찰한 사실과 까닭을 구분해서 본다.');
+  ok((await call(su, 'adminGetSubjects')).some(x => x.채점지침 === '관찰한 사실과 까닭을 구분해서 본다.'), '교과 채점 지침 저장');
+  await throws(call(t, 'teacherRegradeKeepConfirmed', xev, 'bad'), /회차/, '재채점 회차 검사');
+  const before1 = (await call(t, 'teacherGetStudentAnswers', xev, '1')).문항[0];
+  GEMINI_CALLS = [];
+  const rg = await call(t, 'teacherRegradeKeepConfirmed', xev, 'R1700000001');
+  const rgBody = GEMINI_CALLS.map(c => c.body).join('');
+  ok(rg.done && GEMINI_CALLS.length === 1 && /채점 지침/.test(rgBody) && /관찰한 사실과 까닭을/.test(rgBody), '재채점: 지침 포함·한 번에 ' + GEMINI_CALLS.length);
+  const after1 = (await call(t, 'teacherGetStudentAnswers', xev, '1')).문항[0];
+  ok(after1.상태 === '확정' && after1.확정점수 === before1.확정점수 && after1.감점사유 === before1.감점사유 && after1.확정요소점수.근거 === 1, '재채점해도 확정·감점 사유 유지');
+  ok(rg.문항[0].확정 >= 1 && Array.isArray(rg.다른답안), '재채점 비교 결과 ' + JSON.stringify(rg.문항[0]));
+  GEMINI_CALLS = [];
+  const rg2 = await call(t, 'teacherRegradeKeepConfirmed', xev, 'R1700000001');
+  ok(rg2.done && GEMINI_CALLS.length === 0, '같은 회차는 이어서(다시 안 함)');
   await call(t, 'teacherUnconfirmScore', xa.문항[1].답안ID);
   xa = await call(t, 'teacherGetStudentAnswers', xev, '1');
   ok(xa.문항[1].상태 === '교사채점대기', '확정 취소하면 교사채점대기로');

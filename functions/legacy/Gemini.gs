@@ -102,6 +102,12 @@ function buildFixedPart_(evalRow, items, withSummary) {
     lines.push('');
   });
 
+  var subj = evalRow && evalRow['교과ID'] ? findRow_('교과', '교과ID', evalRow['교과ID']) : null;
+  if (subj && String(subj['채점지침'] || '').trim()) {
+    lines.push('[' + (subj['교과명'] || '교과') + ' 채점 지침 — 이 교과의 모든 문항에 적용. 문항의 채점 기준·채점 유의사항과 다르면 문항 쪽을 따른다]');
+    lines.push(String(subj['채점지침']).trim());
+    lines.push('');
+  }
   lines.push('[채점 규칙]');
   lines.push('- 학생마다, 문항마다 따로 판단합니다. 다른 학생의 답안과 비교하지 않습니다.');
   lines.push('- 평가요소마다 다음 순서로 판단합니다. ① 답의뜻: 학생이 이 요소와 관련해 실제로 무슨 말을 했는지 문장 전체의 뜻을 한 줄로 풀어 씁니다(단어를 옮겨 적는 것이 아니라 학생의 주장·설명이 무엇인지). ② 근거: 그 뜻이 기준 문장의 조건을 채우는지 따집니다. ③ 그 다음에 수준을 고릅니다.');
@@ -507,7 +513,13 @@ function scoreFromRubric_(item, elems) {
  * 결과 기록
  * ---------------------------------------------------------- */
 
-function writeItemResult_(sh, rowIndex, item, result, model) {
+/**
+ * opts.keep  = 확정한 문항은 확정 점수·의견을 그대로 두고 AI 결과만 바꾼다 (새 기준으로 다시 채점)
+ * opts.prev  = 바꾸기 전 답안 행 (이전 AI 점수 보관용)
+ * opts.runId = 다시 채점 회차 표시
+ */
+function writeItemResult_(sh, rowIndex, item, result, model, opts) {
+  opts = opts || {};
   var scored = scoreFromRubric_(item, result['요소별']);
 
   var per = scored.lines.map(function (e) {
@@ -520,7 +532,31 @@ function writeItemResult_(sh, rowIndex, item, result, model) {
   if (result['총평']) detail += '\n\n[총평] ' + result['총평'];
   if (detail.length > MAX_AI_TEXT_LEN) detail = detail.substring(0, MAX_AI_TEXT_LEN) + '…(생략)';
 
-  writeFields_(sh, '답안', rowIndex, {
+  var aiFields = {
+    'AI평가내용': detail,
+    'AI요소별점수': per,
+    'AI요소상세': JSON.stringify({
+      요소: scored.lines.map(function (e) {
+        return { 평가요소: e.평가요소, 판정수준: e.판정수준, 점수: e.점수, 근거: e.근거, 답의뜻: e.답의뜻 || '', 확인필요: !!e.확인필요 };
+      }),
+      총평: String(result['총평'] || '')
+    }),
+    'AI예상점수': scored.total,
+    'AI모델': model
+  };
+  if (opts.runId) {
+    aiFields['AI재채점ID'] = opts.runId;
+    aiFields['이전AI점수'] = opts.prev && opts.prev['AI예상점수'] !== '' && opts.prev['AI예상점수'] !== null ? String(opts.prev['AI예상점수']) : '';
+  }
+  if (opts.keep && opts.prev && opts.prev['상태'] === ST_CONFIRMED) {
+    writeFields_(sh, '답안', rowIndex, aiFields);   // 확정 점수·감점 사유·선생님 의견은 그대로
+    return scored.total;
+  }
+  if (opts.runId) {
+    var extra = { 'AI재채점ID': aiFields['AI재채점ID'], '이전AI점수': aiFields['이전AI점수'] };
+  }
+
+  writeFields_(sh, '답안', rowIndex, Object.assign({
     '상태': ST_AI_DONE,
     'AI평가내용': detail,
     'AI요소별점수': per,
@@ -538,7 +574,7 @@ function writeItemResult_(sh, rowIndex, item, result, model) {
     '판정다름': '',
     '교사의견': '',
     '의견시각': ''
-  });
+  }, extra || {}));
   return scored.total;
 }
 

@@ -951,6 +951,7 @@ function tvPaintSubmissions(d) {
       '<button class="primary sm" id="tvBulkResume">이어서 하기</button></div>' : '') +
     '<div class="card"><div class="card-head"><h2>제출 현황</h2><div class="spacer"></div>' +
       '<button class="primary sm" id="tvBulk">반 전체 답안지 올리기</button>' +
+      '<button class="sm" id="tvRegrade" title="확정 점수와 선생님 의견은 그대로 두고, 고친 루브릭·채점 지침으로 AI 판정만 새로 받습니다.">새 기준으로 다시 채점</button>' +
       '<button class="sm" id="tvPdfAll">전체 결과 PDF 저장·인쇄</button>' +
       '<button class="danger sm" id="tvResetAll">우리 반 답안 초기화</button></div>' +
       '<div class="table-scroll"><table><thead><tr>' +
@@ -1035,11 +1036,77 @@ function tvPaintSubmissions(d) {
   Array.prototype.forEach.call(document.querySelectorAll('[data-proxy]'), function (el) {
     el.addEventListener('click', function () { tvProxy(evalId, el.getAttribute('data-proxy')); });
   });
+  on('tvRegrade', 'click', function () {
+    modal('새 기준으로 다시 채점할까요?',
+      '<p class="small">고친 루브릭·채점 유의사항·교과 채점 지침으로 <b>우리 반 답안 전체</b>를 AI가 다시 채점합니다.</p>' +
+      '<ul class="small" style="margin:8px 0 0 18px">' +
+        '<li><b>확정한 문항</b>: 확정 점수·감점 사유·"AI와 판정이 다름" 의견은 <b>그대로</b> 두고, AI 판정만 새로 바뀝니다.</li>' +
+        '<li><b>확정하지 않은 문항</b>: 보통 재평가와 같습니다. 그 문항에 남긴 의견은 지워집니다.</li>' +
+        '<li>교사 직접 채점 문항은 건너뜁니다.</li>' +
+        '<li>끝나면 문항별로 <b>바꾸기 전 AI와 지금 AI가 선생님 확정 점수와 몇 건 맞는지</b> 보여 드립니다.</li>' +
+      '</ul>' +
+      '<p class="small muted mt">반 전체를 다시 채점하므로 일괄 채점과 같은 만큼 시간·비용이 듭니다.</p>',
+      [{ label: '취소', onClick: closeModal },
+       { label: '다시 채점', kind: 'primary', onClick: function () { closeModal(); tvRegrade(evalId); } }]);
+  });
   on('tvBulk', 'click', function () {
     if (TV.bulk && TV.bulk.evalId === evalId && bulkPending()) { tvBulkPaint(); return; }
     tvBulkStart(evalId, d.rows);
   });
   on('tvBulkResume', 'click', function () { tvBulkPaint(); });
+}
+
+/** 새 기준으로 다시 채점 — 시간 한도에 걸리면 같은 회차로 이어서 부른다 */
+function tvRegrade(evalId) {
+  var runId = 'R' + Date.now();
+  var total = 0, rounds = 0;
+  busy(true);
+  toast('새 기준으로 다시 채점하는 중입니다. 반 전체라 몇 분 걸릴 수 있습니다…');
+  var step = function () {
+    rounds++;
+    return call('teacherRegradeKeepConfirmed', S.token, evalId, runId).then(function (r) {
+      total += r.processed || 0;
+      if (!r.done && rounds < 8) { toast('계속 채점하는 중… (남은 답안 ' + r.remaining + '개)'); return step(); }
+      return r;
+    });
+  };
+  step().then(function (r) {
+    busy(false);
+    dropViewCache();
+    if (!r.done) { toast('시간이 오래 걸려 멈췄습니다. 다시 누르면 남은 답안부터 이어서 합니다.', true); tvSubmissions(evalId); return; }
+    var sumB = 0, sumBn = 0, sumA = 0, sumN = 0;
+    var labs = itemTabLabels(r.문항), labBy = {};
+    r.문항.forEach(function (q, i) { labBy[q.순서] = labs[i]; });
+    var rows = r.문항.filter(function (q) { return q.확정; }).map(function (q) {
+      sumB += q.이전일치; sumBn += q.이전있음; sumA += q.지금일치; sumN += q.확정;
+      var better = q.지금일치 - q.이전일치;
+      return '<tr><td class="nowrap">' + esc(labBy[q.순서]) + '</td>' +
+        '<td class="num">' + (q.이전있음 ? q.이전일치 + ' / ' + q.이전있음 : '-') + '</td>' +
+        '<td class="num"><b>' + q.지금일치 + ' / ' + q.확정 + '</b></td>' +
+        '<td class="num" style="color:' + (better > 0 ? '#1e7a46' : better < 0 ? '#9b2c2c' : 'inherit') + '">' + (q.이전있음 ? (better > 0 ? '+' : '') + better : '') + '</td></tr>';
+    }).join('');
+    var diffs = (r.다른답안 || []).map(function (x) {
+      return '<tr><td class="nowrap">' + esc(x.번호) + '번 ' + esc(x.이름) + '</td><td>' + esc(labBy[x.문항순서] || x.문항순서 + '번') + '</td>' +
+        '<td class="num">' + esc(x.확정) + '</td><td class="num">' + (x.이전AI === '' ? '-' : esc(x.이전AI)) + '</td><td class="num"><b>' + esc(x.AI) + '</b></td>' +
+        '<td><button class="ghost sm" data-rgo="' + esc(x.번호) + '" data-rq="' + esc(x.문항순서) + '">보기</button></td></tr>';
+    }).join('');
+    modal('다시 채점 결과',
+      '<p class="small">' + total + '개 문항을 다시 채점했습니다.' + (r.failed ? ' <b style="color:#9b2c2c">결과가 오지 않은 ' + r.failed + '개는 예전 AI 판정 그대로입니다.</b>' : '') + '</p>' +
+      (rows ? '<div class="mt"><b>선생님 확정 점수와 맞은 수</b> — 바꾸기 전 ' + sumB + '/' + sumBn + ' → 지금 <b>' + sumA + '/' + sumN + '</b></div>' +
+        '<div class="table-scroll mt"><table><thead><tr><th>문항</th><th class="num">바꾸기 전</th><th class="num">지금</th><th class="num">변화</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+        : '<p class="small muted mt">아직 확정한 문항이 없어 비교할 것이 없습니다.</p>') +
+      (diffs ? '<div class="mt"><b>아직 확정 점수와 다른 답안 ' + r.다른답안.length + '개</b> <span class="small muted">— 확정 점수를 고칠지, 기준을 더 다듬을지 살펴보세요.</span></div>' +
+        '<div class="table-scroll mt" style="max-height:280px"><table><thead><tr><th>학생</th><th>문항</th><th class="num">확정</th><th class="num">전 AI</th><th class="num">지금 AI</th><th></th></tr></thead><tbody>' + diffs + '</tbody></table></div>' : ''),
+      [{ label: '닫기', kind: 'primary', onClick: function () { closeModal(); tvSubmissions(evalId); } }]);
+    Array.prototype.forEach.call(document.querySelectorAll('[data-rgo]'), function (el) {
+      el.addEventListener('click', function () {
+        closeModal();
+        var no = el.getAttribute('data-rgo'), qn = Number(el.getAttribute('data-rq'));
+        TV.ansEval = evalId; TV.ansNum = no; TV.ansTab = Math.max(0, qn - 1);
+        tvAnswer(evalId, no);
+      });
+    });
+  }).catch(function (e) { busy(false); toast(errMsg(e), true); });
 }
 
 /* ----------------------------------------------------------
@@ -1795,7 +1862,8 @@ function tvPaintAnswer(d) {
   var q = items[cur];
 
   var chip = function (x) {
-    if (x.확정점수 !== '') return '<span class="ichip conf">' + fmtPt(x.확정점수) + '/' + x.배점 + '점</span>';
+    if (x.확정점수 !== '') return '<span class="ichip conf">' + fmtPt(x.확정점수) + '/' + x.배점 + '점</span>' +
+      (x.AI예상점수 !== '' && Math.abs(Number(x.AI예상점수) - Number(x.확정점수)) > 0.001 ? '<span class="ichip pred" title="AI 점수가 확정 점수와 다릅니다">AI ' + fmtPt(x.AI예상점수) + '</span>' : '');
     if (x.AI예상점수 !== '' && x.상태 !== 'AI평가실패') return '<span class="ichip pred">예상 ' + fmtPt(x.AI예상점수) + '/' + x.배점 + '</span>';
     return '<span class="ichip none">-/' + x.배점 + '</span>';
   };
@@ -1938,6 +2006,8 @@ function tvPaintAnswer(d) {
     html +=
       '<div class="card savebar">' +
         '<span class="small muted">' + (q.확정점수 !== '' ? '확정 ' + fmtPt(q.확정점수) + '점' + (q.확정교사 ? ' · ' + esc(q.확정교사) : '') : '아직 확정 전입니다.') + '</span>' +
+        (q.확정점수 !== '' && q.AI예상점수 !== '' && Math.abs(Number(q.AI예상점수) - Number(q.확정점수)) > 0.001
+          ? '<span class="badge warn">AI ' + fmtPt(q.AI예상점수) + '점 — 확정 점수와 다름</span>' : '') +
         '<div class="spacer"></div>' +
         (teacherItem || !q.답안ID ? '' : '<button class="ghost sm" data-re="' + esc(q.답안ID) + '">이 문항만 AI 재평가</button>') +
         (q.확정점수 === '' ? '' : '<button class="danger sm" data-no="' + esc(q.답안ID) + '">확정 취소</button>') +
@@ -3489,8 +3559,10 @@ function avPaintSubjects(list) {
       } else {
         html += '<div class="table-scroll"><table><tbody>';
         list.forEach(function (r) {
-          html += '<tr><td><b>' + esc(r.교과명) + '</b></td>' +
+          html += '<tr><td><b>' + esc(r.교과명) + '</b>' +
+                    (String(r.채점지침 || '').trim() ? ' <span class="badge info">채점 지침 있음</span>' : '') + '</td>' +
                   '<td class="nowrap" style="text-align:right">' +
+                    '<button class="sm" data-sguide="' + esc(r.교과ID) + '">채점 지침</button>' +
                     '<button class="ghost sm" data-sed="' + esc(r.교과ID) + '" data-nm="' + esc(r.교과명) + '">이름 변경</button>' +
                     '<button class="ghost sm" data-sdel="' + esc(r.교과ID) + '" data-nm="' + esc(r.교과명) + '">삭제</button>' +
                   '</td></tr>';
@@ -3505,6 +3577,26 @@ function avPaintSubjects(list) {
         call('adminAddSubject', S.token, val('subjName'))
           .then(function () { busy(false); toast('추가했습니다.'); avSubjects(); })
           .catch(function (e) { busy(false); toast(errMsg(e), true); });
+      });
+
+      Array.prototype.forEach.call(document.querySelectorAll('[data-sguide]'), function (el) {
+        el.addEventListener('click', function () {
+          var r = list.filter(function (x) { return x.교과ID === el.getAttribute('data-sguide'); })[0];
+          modal(r.교과명 + ' 채점 지침',
+            '<p class="small muted">이 교과의 <b>모든 평가</b>를 AI가 채점할 때 함께 보냅니다. 문항의 채점 기준·채점 유의사항과 다르면 문항 쪽이 우선합니다. ' +
+              '한 줄에 하나씩, 짧고 분명하게 쓰세요. 비우면 지침 없이 채점합니다.</p>' +
+            '<textarea id="sgText" style="min-height:260px" placeholder="예) 질문이 요구하는 원인 → 결과 방향으로 설명했는지 본다.">' + esc(r.채점지침 || '') + '</textarea>' +
+            '<div class="hint" id="sgCnt"></div>',
+            [{ label: '취소', onClick: closeModal },
+             { label: '저장', kind: 'primary', onClick: function () {
+               busy(true);
+               call('adminSetSubjectGuide', S.token, r.교과ID, val('sgText'))
+                 .then(function () { busy(false); closeModal(); toast(r.교과명 + ' 채점 지침을 저장했습니다. 다음 채점부터 적용됩니다.'); avSubjects(); })
+                 .catch(function (e) { busy(false); toast(errMsg(e), true); });
+             } }]);
+          var cnt = function () { $('sgCnt').textContent = val('sgText').length + ' / 4000자'; };
+          $('sgText').addEventListener('input', cnt); cnt();
+        });
       });
 
       Array.prototype.forEach.call(document.querySelectorAll('[data-sed]'), function (el) {
